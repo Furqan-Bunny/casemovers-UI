@@ -1,0 +1,203 @@
+{
+  "data": {
+    "boards": [
+      {
+        "name": "Case Management",
+        "columns": [
+          {
+            "id": "name",
+            "title": "Name",
+            "type": "name"
+          },
+          {
+            "id": "subtasks_mksdmave",
+            "title": "Subitems",
+            "type": "subtasks"
+          },
+          {
+            "id": "lookup_mkt8webn",
+            "title": "Subitems Mirror",
+            "type": "mirror"
+          },
+          {
+            "id": "person",
+            "title": "Internal Case Manager",
+            "type": "people"
+          },
+          {
+            "id": "date_mksdtyd8",
+            "title": "DOB",
+            "type": "date"
+          },
+          {
+            "id": "date_mksmjjpz",
+            "title": "Requested Scheduling Time",
+            "type": "date"
+          },
+          {
+            "id": "text_mksdstkq",
+            "title": "ChartID",
+            "type": "text"
+          },
+          {
+            "id": "date_mksd1w4r",
+            "title": "DOI",
+            "type": "date"
+          },
+          {
+            "id": "board_relation_mksdk142",
+            "title": "Referral Source Directory",
+            "type": "board_relation"
+          },
+          {
+            "id": "board_relation_mktbzv5y",
+            "title": "Law Firm",
+            "type": "board_relation"
+          },
+          {
+            "id": "board_relation_mktb1v1m",
+            "title": "Attorney Contact",
+            "type": "board_relation"
+          },
+          {
+            "id": "lookup_mktbne6v",
+            "title": "Attorney Email",
+            "type": "mirror"
+          },
+          {
+            "id": "board_relation_mktbeeq7",
+            "title": "Case Manager Contact",
+            "type": "board_relation"
+          },
+          {
+            "id": "color_mksdbcsz",
+            "title": "Referral Type",
+            "type": "status"
+          },
+          {
+            "id": "status",
+            "title": "Status",
+            "type": "status"
+          },
+          {
+            "id": "color_mkspvhy3",
+            "title": "Conversion Lost Reason",
+            "type": "status"
+          },
+          {
+            "id": "board_relation_mksmb7fm",
+            "title": "Location Directory",
+            "type": "board_relation"
+          },
+          {
+            "id": "color_mkt3py0r",
+            "title": "Policy Limits",
+            "type": "status"
+          },
+          {
+            "id": "numeric_mkt375jm",
+            "title": "Policy Limits",
+            "type": "numbers"
+          },
+          {
+            "id": "lookup_mkt8mdqp",
+            "title": "Appointments",
+            "type": "mirror"
+          },
+          {
+            "id": "lookup_mkt8gw2",
+            "title": "Procedures",
+            "type": "mirror"
+          },
+          {
+            "id": "email_mksvmc5x",
+            "title": "Patient Email",
+            "type": "email"
+          },
+          {
+            "id": "phone_mksmjt87",
+            "title": "Patient Phone #",
+            "type": "phone"
+          },
+          {
+            "id": "text_mksd272z",
+            "title": "Address",
+            "type": "text"
+          },
+          {
+            "id": "file_mks2st7s",
+            "title": "Files",
+            "type": "file"
+          },
+          {
+            "id": "pulse_log_mksd383d",
+            "title": "Creation log",
+            "type": "creation_log"
+          },
+          {
+            "id": "pulse_updated_mksdm74b",
+            "title": "Last updated",
+            "type": "last_updated"
+          },
+          {
+            "id": "pulse_id_mksmg70b",
+            "title": "CaseID",
+            "type": "item_id"
+          },
+          {
+            "id": "text_mkt1qcn7",
+            "title": "Gmail-ThreadID",
+            "type": "text"
+          },
+          {
+            "id": "board_relation_mkt1drn2",
+            "title": "Appointments",
+            "type": "board_relation"
+          },
+          {
+            "id": "date_mkt356p0",
+            "title": "Date Added",
+            "type": "date"
+          }
+        ],
+        "groups": [
+          {
+            "title": "Intake",
+            "id": "topics"
+          },
+          {
+            "title": "Initial Scheduling in Progress",
+            "id": "group_mksevrhe"
+          },
+          {
+            "title": "Initial Evaluation",
+            "id": "group_title"
+          },
+          {
+            "title": "Physical Therapy",
+            "id": "group_mktbt25m"
+          },
+          {
+            "title": "Follow up after PT",
+            "id": "group_mktbnqd5"
+          },
+          {
+            "title": "Pending imaging",
+            "id": "group_mksddnnn"
+          },
+          {
+            "title": "Follow up after imaging",
+            "id": "group_mksp7tkp"
+          },
+          {
+            "title": "Conversion Lost",
+            "id": "group_mksdebq5"
+          }
+        ]
+      }
+    ]
+  },
+  "extensions": {
+    "request_id": "26500c1b-7231-9fed-a78d-8070dc8b98fb"
+  }
+}

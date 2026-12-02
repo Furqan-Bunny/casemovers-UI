@@ -1,0 +1,111 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Deposition Requests",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "person",
+              "title": "Person",
+              "type": "people"
+            },
+            {
+              "id": "board_relation_mkv17zx8",
+              "title": "Linked Patient",
+              "type": "board_relation"
+            },
+            {
+              "id": "status",
+              "title": "Scheduling Status",
+              "type": "status"
+            },
+            {
+              "id": "color_mkv1dt2v",
+              "title": "Deposition Type",
+              "type": "status"
+            },
+            {
+              "id": "numeric_mkv16hxj",
+              "title": "Hourly Rate",
+              "type": "numbers"
+            },
+            {
+              "id": "numeric_mkv1v3r1",
+              "title": "Billable Hours",
+              "type": "numbers"
+            },
+            {
+              "id": "formula_mkv11gmc",
+              "title": "Total Invoice",
+              "type": "formula"
+            },
+            {
+              "id": "date4",
+              "title": "Deposition Date",
+              "type": "date"
+            },
+            {
+              "id": "lookup_mkv1jv92",
+              "title": "Law Firm",
+              "type": "mirror"
+            },
+            {
+              "id": "color_mkv65hy2",
+              "title": "Payment",
+              "type": "status"
+            },
+            {
+              "id": "lookup_mkv1yyeh",
+              "title": "Attorney",
+              "type": "mirror"
+            },
+            {
+              "id": "lookup_mkv1qevn",
+              "title": "Case Manager",
+              "type": "mirror"
+            },
+            {
+              "id": "pulse_log_mkv1xtv2",
+              "title": "Creation log",
+              "type": "creation_log"
+            },
+            {
+              "id": "date_mkv160wp",
+              "title": "Request Created Date",
+              "type": "date"
+            }
+          ],
+          "groups": [
+            {
+              "id": "topics",
+              "title": "Deposition Requested"
+            },
+            {
+              "id": "group_mkv1c7ay",
+              "title": "Deposition Pending Scheduling"
+            },
+            {
+              "id": "group_title",
+              "title": "Deposition Scheduled"
+            },
+            {
+              "id": "group_mkv18gee",
+              "title": "Deposition Complete"
+            },
+            {
+              "id": "group_mkv6qkfy",
+              "title": "Canceled Request"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "67e80642-f591-909c-9460-133170ec37be"
+    }
+  }

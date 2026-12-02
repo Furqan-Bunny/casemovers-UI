@@ -1,0 +1,549 @@
+'use client';
+
+import React, { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
+import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { Search, Plus, Trash2, X, Filter } from 'lucide-react';
+
+// Column type from Monday.com
+interface BoardColumn {
+  id: string;
+  title: string;
+  type: string;
+}
+
+// Single filter condition
+export interface SearchFilter {
+  id: string;
+  columnId: string;
+  columnName: string;
+  columnType: string;
+  operator: string;
+  value: string;
+}
+
+// Operators based on column type
+const OPERATORS_BY_TYPE: Record<string, { value: string; label: string }[]> = {
+  text: [
+    { value: 'contains', label: 'Contains' },
+    { value: 'equals', label: 'Equals' },
+    { value: 'starts_with', label: 'Starts with' },
+    { value: 'ends_with', label: 'Ends with' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  long_text: [
+    { value: 'contains', label: 'Contains' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  status: [
+    { value: 'equals', label: 'Equals' },
+    { value: 'not_equals', label: 'Not equals' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  date: [
+    { value: 'equals', label: 'Equals' },
+    { value: 'before', label: 'Before' },
+    { value: 'after', label: 'After' },
+    { value: 'between', label: 'Between' },
+    { value: 'next_7_days', label: 'Next 7 days' },
+    { value: 'next_30_days', label: 'Next 30 days' },
+    { value: 'last_7_days', label: 'Last 7 days' },
+    { value: 'last_30_days', label: 'Last 30 days' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  numbers: [
+    { value: 'equals', label: 'Equals' },
+    { value: 'not_equals', label: 'Not equals' },
+    { value: 'greater_than', label: 'Greater than' },
+    { value: 'less_than', label: 'Less than' },
+    { value: 'between', label: 'Between' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  email: [
+    { value: 'contains', label: 'Contains' },
+    { value: 'equals', label: 'Equals' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  phone: [
+    { value: 'contains', label: 'Contains' },
+    { value: 'equals', label: 'Equals' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+  // Default for unknown types
+  default: [
+    { value: 'contains', label: 'Contains' },
+    { value: 'equals', label: 'Equals' },
+    { value: 'is_empty', label: 'Is empty' },
+    { value: 'is_not_empty', label: 'Is not empty' },
+  ],
+};
+
+// Get operators for a column type
+function getOperatorsForType(columnType: string): { value: string; label: string }[] {
+  return OPERATORS_BY_TYPE[columnType] || OPERATORS_BY_TYPE.default;
+}
+
+// Check if operator needs value input
+function operatorNeedsValue(operator: string): boolean {
+  return !['is_empty', 'is_not_empty', 'next_7_days', 'next_30_days', 'last_7_days', 'last_30_days'].includes(operator);
+}
+
+// Check if operator needs second value (for "between")
+function operatorNeedsSecondValue(operator: string): boolean {
+  return operator === 'between';
+}
+
+interface QueryBuilderProps {
+  isOpen: boolean;
+  onClose: () => void;
+  columns: BoardColumn[];
+  searchableColumnIds: string[];
+  filters: SearchFilter[];
+  onApplyFilters: (filters: SearchFilter[]) => void;
+}
+
+export function QueryBuilder({
+  isOpen,
+  onClose,
+  columns,
+  searchableColumnIds,
+  filters,
+  onApplyFilters,
+}: QueryBuilderProps) {
+  const [localFilters, setLocalFilters] = useState<SearchFilter[]>(filters);
+
+  // Get searchable columns only
+  const searchableColumns = columns.filter(col => searchableColumnIds.includes(col.id));
+
+  // Add new filter
+  const addFilter = () => {
+    if (searchableColumns.length === 0) return;
+
+    const firstColumn = searchableColumns[0];
+    const operators = getOperatorsForType(firstColumn.type);
+
+    const newFilter: SearchFilter = {
+      id: `filter_${Date.now()}`,
+      columnId: firstColumn.id,
+      columnName: firstColumn.title,
+      columnType: firstColumn.type,
+      operator: operators[0]?.value || 'contains',
+      value: '',
+    };
+
+    setLocalFilters([...localFilters, newFilter]);
+  };
+
+  // Remove filter
+  const removeFilter = (filterId: string) => {
+    setLocalFilters(localFilters.filter(f => f.id !== filterId));
+  };
+
+  // Update filter
+  const updateFilter = (filterId: string, updates: Partial<SearchFilter>) => {
+    setLocalFilters(localFilters.map(f => {
+      if (f.id !== filterId) return f;
+
+      const updated = { ...f, ...updates };
+
+      // If column changed, update related fields and reset operator/value
+      if (updates.columnId && updates.columnId !== f.columnId) {
+        const column = searchableColumns.find(c => c.id === updates.columnId);
+        if (column) {
+          const operators = getOperatorsForType(column.type);
+          updated.columnName = column.title;
+          updated.columnType = column.type;
+          updated.operator = operators[0]?.value || 'contains';
+          updated.value = '';
+        }
+      }
+
+      // If operator changed to one that doesn't need value, clear value
+      if (updates.operator && !operatorNeedsValue(updates.operator)) {
+        updated.value = '';
+      }
+
+      return updated;
+    }));
+  };
+
+  // Apply filters
+  const handleApply = () => {
+    // Filter out incomplete filters (those that need value but don't have it)
+    const validFilters = localFilters.filter(f => {
+      if (!operatorNeedsValue(f.operator)) return true;
+      return f.value.trim() !== '';
+    });
+    onApplyFilters(validFilters);
+    onClose();
+  };
+
+  // Clear all filters
+  const handleClearAll = () => {
+    setLocalFilters([]);
+  };
+
+  // Reset to original filters when modal opens
+  React.useEffect(() => {
+    if (isOpen) {
+      setLocalFilters(filters);
+    }
+  }, [isOpen, filters]);
+
+  return (
+    <Dialog open={isOpen} onOpenChange={onClose}>
+      <DialogContent className="max-w-2xl max-h-[80vh] overflow-hidden flex flex-col">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Search className="h-5 w-5 text-orange-600" />
+            Advanced Search
+          </DialogTitle>
+        </DialogHeader>
+
+        <div className="flex-1 overflow-y-auto py-4">
+          {searchableColumns.length === 0 ? (
+            <div className="text-center py-8 text-gray-500">
+              <Filter className="h-12 w-12 mx-auto mb-3 text-gray-300" />
+              <p>No searchable columns configured.</p>
+              <p className="text-sm">Contact your administrator to enable search.</p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {localFilters.length === 0 ? (
+                <div className="text-center py-8 text-gray-500 border-2 border-dashed border-gray-200 rounded-lg">
+                  <Search className="h-8 w-8 mx-auto mb-2 text-gray-300" />
+                  <p>No filters added yet.</p>
+                  <p className="text-sm">Click "Add Filter" to start searching.</p>
+                </div>
+              ) : (
+                localFilters.map((filter, index) => (
+                  <div
+                    key={filter.id}
+                    className="flex items-start gap-3 p-4 bg-gray-50 rounded-lg border"
+                  >
+                    <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {/* Column Select */}
+                      <div>
+                        <Label className="text-xs text-gray-500 mb-1 block">Column</Label>
+                        <Select
+                          value={filter.columnId}
+                          onValueChange={(value) => updateFilter(filter.id, { columnId: value })}
+                        >
+                          <SelectTrigger className="h-9">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {searchableColumns.map(col => (
+                              <SelectItem key={col.id} value={col.id}>
+                                {col.title}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      {/* Operator Select */}
+                      <div>
+                        <Label className="text-xs text-gray-500 mb-1 block">Operator</Label>
+                        <Select
+                          value={filter.operator}
+                          onValueChange={(value) => updateFilter(filter.id, { operator: value })}
+                        >
+                          <SelectTrigger className="h-9">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {getOperatorsForType(filter.columnType).map(op => (
+                              <SelectItem key={op.value} value={op.value}>
+                                {op.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      {/* Value Input */}
+                      <div>
+                        <Label className="text-xs text-gray-500 mb-1 block">Value</Label>
+                        {operatorNeedsValue(filter.operator) ? (
+                          filter.columnType === 'date' ? (
+                            <Input
+                              type="date"
+                              className="h-9"
+                              value={filter.value}
+                              onChange={(e) => updateFilter(filter.id, { value: e.target.value })}
+                            />
+                          ) : filter.columnType === 'numbers' ? (
+                            <Input
+                              type="number"
+                              className="h-9"
+                              placeholder="Enter number..."
+                              value={filter.value}
+                              onChange={(e) => updateFilter(filter.id, { value: e.target.value })}
+                            />
+                          ) : (
+                            <Input
+                              type="text"
+                              className="h-9"
+                              placeholder="Enter value..."
+                              value={filter.value}
+                              onChange={(e) => updateFilter(filter.id, { value: e.target.value })}
+                            />
+                          )
+                        ) : (
+                          <div className="h-9 flex items-center text-sm text-gray-400 italic">
+                            No value needed
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Remove Button */}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-red-500 hover:text-red-700 hover:bg-red-50 mt-5"
+                      onClick={() => removeFilter(filter.id)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                ))
+              )}
+
+              {/* Add Filter Button */}
+              <Button
+                variant="outline"
+                className="w-full border-dashed"
+                onClick={addFilter}
+              >
+                <Plus className="h-4 w-4 mr-2" />
+                Add Filter
+              </Button>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter className="border-t pt-4">
+          <div className="flex items-center justify-between w-full">
+            <Button
+              variant="ghost"
+              onClick={handleClearAll}
+              disabled={localFilters.length === 0}
+            >
+              Clear All
+            </Button>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button
+                onClick={handleApply}
+                className="bg-orange-600 hover:bg-orange-700"
+              >
+                <Search className="h-4 w-4 mr-2" />
+                Apply Filters
+              </Button>
+            </div>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// Filter chip component to show active filters
+interface ActiveFiltersProps {
+  filters: SearchFilter[];
+  onRemoveFilter: (filterId: string) => void;
+  onClearAll: () => void;
+  onEditFilters: () => void;
+}
+
+export function ActiveFilters({ filters, onRemoveFilter, onClearAll, onEditFilters }: ActiveFiltersProps) {
+  if (filters.length === 0) return null;
+
+  const getOperatorLabel = (operator: string): string => {
+    const allOperators = Object.values(OPERATORS_BY_TYPE).flat();
+    const found = allOperators.find(op => op.value === operator);
+    return found?.label || operator;
+  };
+
+  return (
+    <div className="flex items-center gap-2 flex-wrap p-3 bg-orange-50 rounded-lg border border-orange-200">
+      <span className="text-sm font-medium text-orange-700">Active Filters:</span>
+      {filters.map(filter => (
+        <Badge
+          key={filter.id}
+          variant="secondary"
+          className="bg-white border border-orange-200 text-orange-700 flex items-center gap-1 pr-1"
+        >
+          <span className="font-medium">{filter.columnName}</span>
+          <span className="text-orange-500">{getOperatorLabel(filter.operator)}</span>
+          {operatorNeedsValue(filter.operator) && (
+            <span className="font-semibold">"{filter.value}"</span>
+          )}
+          <button
+            onClick={() => onRemoveFilter(filter.id)}
+            className="ml-1 p-0.5 hover:bg-orange-100 rounded"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </Badge>
+      ))}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="text-orange-600 hover:text-orange-700 h-6 px-2"
+        onClick={onEditFilters}
+      >
+        Edit
+      </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="text-gray-500 hover:text-gray-700 h-6 px-2"
+        onClick={onClearAll}
+      >
+        Clear all
+      </Button>
+    </div>
+  );
+}
+
+// Utility function to apply filters to items
+export function applyFiltersToItems(items: any[], filters: SearchFilter[]): any[] {
+  if (filters.length === 0) return items;
+
+  return items.filter(item => {
+    // Item must match ALL filters (AND logic)
+    return filters.every(filter => {
+      const columnValue = item.column_values?.find((cv: any) => cv.id === filter.columnId);
+
+      // Get the text value from column
+      let textValue = '';
+      if (columnValue) {
+        if (columnValue.text) {
+          textValue = columnValue.text;
+        } else if (columnValue.display_value) {
+          textValue = columnValue.display_value;
+        } else if (columnValue.value) {
+          try {
+            const parsed = JSON.parse(columnValue.value);
+            if (typeof parsed === 'string') {
+              textValue = parsed;
+            } else if (parsed.label) {
+              textValue = parsed.label; // For status columns
+            } else if (parsed.text) {
+              textValue = parsed.text;
+            } else if (parsed.date) {
+              textValue = parsed.date; // For date columns
+            }
+          } catch {
+            textValue = columnValue.value;
+          }
+        }
+      }
+
+      const lowerTextValue = textValue.toLowerCase();
+      const lowerFilterValue = filter.value.toLowerCase();
+
+      switch (filter.operator) {
+        case 'contains':
+          return lowerTextValue.includes(lowerFilterValue);
+
+        case 'equals':
+          return lowerTextValue === lowerFilterValue;
+
+        case 'not_equals':
+          return lowerTextValue !== lowerFilterValue;
+
+        case 'starts_with':
+          return lowerTextValue.startsWith(lowerFilterValue);
+
+        case 'ends_with':
+          return lowerTextValue.endsWith(lowerFilterValue);
+
+        case 'is_empty':
+          return !textValue || textValue.trim() === '';
+
+        case 'is_not_empty':
+          return textValue && textValue.trim() !== '';
+
+        case 'greater_than':
+          return parseFloat(textValue) > parseFloat(filter.value);
+
+        case 'less_than':
+          return parseFloat(textValue) < parseFloat(filter.value);
+
+        case 'before': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const filterDate = new Date(filter.value);
+          return itemDate < filterDate;
+        }
+
+        case 'after': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const filterDate = new Date(filter.value);
+          return itemDate > filterDate;
+        }
+
+        case 'next_7_days': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+          const next7 = new Date(today);
+          next7.setDate(next7.getDate() + 7);
+          return itemDate >= today && itemDate <= next7;
+        }
+
+        case 'next_30_days': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+          const next30 = new Date(today);
+          next30.setDate(next30.getDate() + 30);
+          return itemDate >= today && itemDate <= next30;
+        }
+
+        case 'last_7_days': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const today = new Date();
+          today.setHours(23, 59, 59, 999);
+          const last7 = new Date(today);
+          last7.setDate(last7.getDate() - 7);
+          return itemDate >= last7 && itemDate <= today;
+        }
+
+        case 'last_30_days': {
+          if (!textValue) return false;
+          const itemDate = new Date(textValue);
+          const today = new Date();
+          today.setHours(23, 59, 59, 999);
+          const last30 = new Date(today);
+          last30.setDate(last30.getDate() - 30);
+          return itemDate >= last30 && itemDate <= today;
+        }
+
+        default:
+          return true;
+      }
+    });
+  });
+}

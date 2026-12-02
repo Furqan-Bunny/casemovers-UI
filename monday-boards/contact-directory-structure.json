@@ -1,0 +1,99 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Contact Directory",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "text0",
+              "title": "Title",
+              "type": "text"
+            },
+            {
+              "id": "board_relation_mksdnrwk",
+              "title": "Company",
+              "type": "board_relation"
+            },
+            {
+              "id": "color_mksdmw6e",
+              "title": "Department",
+              "type": "status"
+            },
+            {
+              "id": "text_mksddet9",
+              "title": "Title",
+              "type": "text"
+            },
+            {
+              "id": "lookup_mksdnyb2",
+              "title": "Website URL",
+              "type": "mirror"
+            },
+            {
+              "id": "status",
+              "title": "Type",
+              "type": "status"
+            },
+            {
+              "id": "status5",
+              "title": "Priority",
+              "type": "status"
+            },
+            {
+              "id": "phone",
+              "title": "Phone",
+              "type": "phone"
+            },
+            {
+              "id": "email",
+              "title": "Email",
+              "type": "email"
+            },
+            {
+              "id": "date",
+              "title": "Next interaction",
+              "type": "date"
+            },
+            {
+              "id": "text4",
+              "title": "Notes",
+              "type": "text"
+            },
+            {
+              "id": "pulse_updated_mksdxbpj",
+              "title": "Last updated",
+              "type": "last_updated"
+            },
+            {
+              "id": "date_mksdf69h",
+              "title": "Date Added",
+              "type": "date"
+            },
+            {
+              "id": "text_mktbdkns",
+              "title": "CaseMoversPortalID",
+              "type": "text"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Active",
+              "id": "topics"
+            },
+            {
+              "title": "Inactive",
+              "id": "group_mksdmje1"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "7da12aba-8d81-9292-8ab9-bf117b33f7a5"
+    }
+  }

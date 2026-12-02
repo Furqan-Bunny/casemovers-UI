@@ -1,0 +1,276 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Thin, subtle scrollbar for wide data tables (horizontal scroll). Keeps the
+   scrollbar available but out of the way so it doesn't look heavy/ugly. */
+.subtle-scroll {
+  scrollbar-width: thin;                 /* Firefox */
+  scrollbar-color: rgba(148, 163, 184, 0.5) transparent;
+}
+.subtle-scroll::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+.subtle-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.subtle-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.4);   /* slate-400 @ 40% */
+  border-radius: 9999px;
+}
+.subtle-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.6);   /* slate-500 @ 60% */
+}
+
+:root {
+  color-scheme: light;
+}
+
+@layer base {
+  :root {
+    /* Paper: cool off-white canvas; surfaces are white. */
+    --background: 216 33% 97%;      /* #F5F7FA */
+    --foreground: 215 46% 15%;      /* #142236 ink */
+    --card: 0 0% 100%;
+    --card-foreground: 215 46% 15%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 215 46% 15%;
+    --primary: 214 56% 23%;         /* #1A365D brand navy */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 174 53% 30%;       /* #247A71 brand teal, AA on white */
+    --secondary-foreground: 0 0% 100%;
+    --muted: 214 30% 95%;           /* #EEF1F6 */
+    --muted-foreground: 215 16% 42%;/* #5B6779 */
+    --accent: 214 32% 94%;          /* hover wash */
+    --accent-foreground: 215 46% 15%;
+    --destructive: 0 66% 47%;       /* #C42B2B */
+    --destructive-foreground: 0 0% 100%;
+    --success: 152 52% 32%;
+    --warning: 36 78% 42%;
+    --border: 216 24% 89%;          /* #DDE3EB */
+    --input: 216 22% 84%;           /* #CFD7E2 */
+    --ring: 174 53% 36%;            /* teal focus ring */
+    --chart-1: 214 56% 23%;
+    --chart-2: 174 53% 36%;
+    --chart-3: 213 50% 56%;
+    --chart-4: 38 80% 52%;
+    --chart-5: 350 60% 52%;
+    --radius: 0.625rem;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+  /* Numbers line up in tables, stats and dates. */
+  table, .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+  /* Every page renders its own <main>; it eases in on navigation. */
+  main {
+    animation: page-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@keyframes page-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes caret-blink {
+  0%,
+  70%,
+  100% {
+    opacity: 1;
+  }
+  20%,
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes blob {
+  0% {
+    transform: translate(0px, 0px) scale(1);
+  }
+  33% {
+    transform: translate(30px, -50px) scale(1.1);
+  }
+  66% {
+    transform: translate(-20px, 20px) scale(0.9);
+  }
+  100% {
+    transform: translate(0px, 0px) scale(1);
+  }
+}
+
+@keyframes float {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-10px);
+  }
+}
+
+@keyframes bounce {
+  0%, 80%, 100% {
+    transform: scale(1) translateY(0);
+  }
+  40% {
+    transform: scale(1.2) translateY(-10px);
+  }
+}
+
+@keyframes float-particle {
+  0% {
+    transform: translateY(100vh) translateX(0);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.2;
+  }
+  90% {
+    opacity: 0.2;
+  }
+  100% {
+    transform: translateY(-100vh) translateX(100px);
+    opacity: 0;
+  }
+}
+
+@keyframes slide-right {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes loading-bar {
+  0% {
+    width: 0%;
+  }
+  100% {
+    width: 100%;
+  }
+}
+
+@layer utilities {
+  .animate-shimmer {
+    background: linear-gradient(
+      90deg,
+      rgb(229 231 235 / 0) 0%,
+      rgb(229 231 235 / 0.8) 50%,
+      rgb(229 231 235 / 0) 100%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.5s infinite;
+  }
+  
+  .skeleton {
+    @apply relative overflow-hidden bg-gray-200 before:absolute before:inset-0 before:animate-shimmer;
+  }
+  
+  .animate-blob {
+    animation: blob 7s infinite;
+  }
+  
+  .animation-delay-2000 {
+    animation-delay: 2s;
+  }
+  
+  .animation-delay-4000 {
+    animation-delay: 4s;
+  }
+  
+  .animate-slide-right {
+    animation: slide-right 2s ease-in-out infinite;
+  }
+  
+  .animate-loading-bar {
+    animation: loading-bar 2.5s ease-out forwards;
+  }
+}
+
+/* ───────────── CaseMovers loaders ─────────────
+   Brand loader: the logo assembles itself. The teal folder and the navy speech bubble slide
+   together, the white cross pops in, holds, then they part and repeat.
+   Inline loader: three small tiles pass a pulse along (for buttons and small spots).
+   Never a rotating ring. */
+.cm-loader { display: inline-flex; flex-direction: column; align-items: center; gap: 14px; }
+.cm-mark { width: var(--cm-size, 40px); height: auto; overflow: visible; }
+.cm-mark .folder { fill: #247A71; animation: cm-folder 1.8s cubic-bezier(.65,0,.35,1) infinite; }
+.cm-mark .bubble { fill: #1A365D; opacity: .94; animation: cm-bubble 1.8s cubic-bezier(.65,0,.35,1) infinite; }
+.cm-mark .cross { fill: #fff; transform-box: fill-box; transform-origin: center; animation: cm-cross 1.8s cubic-bezier(.34,1.56,.64,1) infinite; }
+.cm-loader.on-dark .cm-mark .bubble { fill: #3E5F95; }
+.cm-loader-label { font-size: 13px; font-weight: 500; color: hsl(var(--muted-foreground)); letter-spacing: .01em; }
+.cm-loader-label::after { content: ''; display: inline-block; width: 1.2em; text-align: left; animation: cm-ellipsis 1.2s steps(4, end) infinite; }
+.cm-loader.on-dark .cm-loader-label { color: rgb(255 255 255 / .75); }
+
+@keyframes cm-folder {
+  0%, 100% { transform: translate(14px, -14px); opacity: 0; }
+  30%, 78% { transform: translate(0, 0); opacity: 1; }
+  92% { opacity: 1; }
+}
+@keyframes cm-bubble {
+  0%, 100% { transform: translate(-14px, 14px); opacity: 0; }
+  30%, 78% { transform: translate(0, 0); opacity: .94; }
+  92% { opacity: .94; }
+}
+@keyframes cm-cross {
+  0%, 30% { transform: scale(0) rotate(-45deg); opacity: 0; }
+  46%, 74% { transform: scale(1) rotate(0); opacity: 1; }
+  86%, 100% { transform: scale(0) rotate(45deg); opacity: 0; }
+}
+@keyframes cm-ellipsis { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75%, 100% { content: '...'; } }
+
+/* Inline: three case tiles, a pulse passes left to right. Sized by the element's own h/w classes. */
+.cm-dots { display: inline-flex; align-items: center; justify-content: center; gap: 12%; flex-shrink: 0; vertical-align: middle; }
+.cm-dots > span { width: 24%; aspect-ratio: 1; border-radius: 22%; background: currentColor; opacity: .3; animation: cm-dot 1s cubic-bezier(.4,0,.2,1) infinite; }
+.cm-dots > span:nth-child(2) { animation-delay: .14s; }
+.cm-dots > span:nth-child(3) { animation-delay: .28s; }
+@keyframes cm-dot {
+  0%, 70%, 100% { opacity: .3; transform: translateY(0) scale(.85); }
+  30% { opacity: 1; transform: translateY(-30%) scale(1); }
+}
+
+/* Skeleton sweep (replaces pulse). */
+.cm-skel { position: relative; overflow: hidden; }
+.cm-skel::after { content: ''; position: absolute; inset: 0; transform: translateX(-100%); background: linear-gradient(90deg, transparent, rgb(255 255 255 / .65), transparent); animation: cm-sweep 1.5s ease-in-out infinite; }
+@keyframes cm-sweep { 100% { transform: translateX(100%); } }
+
+
+@media (prefers-reduced-motion: reduce) {
+  .cm-mark .folder, .cm-mark .bubble, .cm-mark .cross, .cm-dots > span, .cm-skel::after, .cm-loader-label::after { animation: none !important; }
+  .cm-dots > span { opacity: .6; }
+  .cm-loader-label::after { content: '...'; }
+}

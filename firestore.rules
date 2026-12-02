@@ -1,0 +1,228 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isAdmin() {
+      return isAuthenticated() && 
+        request.auth.token.admin == true;
+    }
+    
+    function isPracticeAdmin(practiceId) {
+      return isAuthenticated() && 
+        request.auth.token.practiceId == practiceId &&
+        request.auth.token.role == 'practice_admin';
+    }
+    
+    function belongsToPractice(practiceId) {
+      return isAuthenticated() && 
+        request.auth.token.practiceId == practiceId;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && 
+        request.auth.uid == userId;
+    }
+    
+    // Invitations Collection
+    // Only admins can read/write invitations
+    match /invitations/{invitationId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+    
+    // Medical Practices Collection
+    match /medicalPractices/{practiceId} {
+      // Admins have full access
+      allow read, write: if isAdmin();
+      
+      // Practice admins can read and update their own practice
+      allow read: if belongsToPractice(practiceId);
+      allow update: if isPracticeAdmin(practiceId) && 
+        // Prevent changing critical fields
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['practiceId', 'invitationId', 'createdAt']);
+    }
+    
+    // Practice Users Collection
+    match /practiceUsers/{userId} {
+      // Users can read their own profile
+      allow read: if isOwner(userId);
+      
+      // Admins can read/write all users
+      allow read, write: if isAdmin();
+      
+      // Practice admins can read users in their practice
+      allow read: if isPracticeAdmin(resource.data.practiceId);
+      
+      // Practice admins can create/update users in their practice
+      allow create: if isPracticeAdmin(request.resource.data.practiceId) &&
+        request.resource.data.practiceId == request.auth.token.practiceId;
+      
+      allow update: if isPracticeAdmin(resource.data.practiceId) &&
+        // Prevent changing critical fields
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['userId', 'practiceId', 'createdAt']) &&
+        // Ensure practice ID doesn't change
+        request.resource.data.practiceId == resource.data.practiceId;
+      
+      // Users can update their own profile (limited fields)
+      allow update: if isOwner(userId) &&
+        // Only allow updating specific fields
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['displayName', 'photoURL', 'title', 'updatedAt']);
+    }
+    
+    // Audit Logs Collection
+    // Write-only collection for security auditing
+    match /auditLogs/{logId} {
+      // Anyone authenticated can create logs
+      allow create: if isAuthenticated() &&
+        // Ensure required fields are present
+        request.resource.data.keys().hasAll(['userId', 'action', 'timestamp']) &&
+        // Ensure userId matches authenticated user
+        request.resource.data.userId == request.auth.uid &&
+        // Ensure timestamp is server timestamp
+        request.resource.data.timestamp == request.time;
+      
+      // Only admins can read logs
+      allow read: if isAdmin();
+      
+      // Never allow updates or deletes (immutable logs)
+      allow update, delete: if false;
+    }
+    
+    // Users Collection (for general user profiles)
+    // IMPORTANT: This is the existing rule from your current Firestore
+    match /users/{userId} {
+      // Users can read their own profile
+      allow read: if request.auth != null && request.auth.uid == userId;
+      
+      // Users can create their own profile
+      allow create: if request.auth != null && request.auth.uid == userId;
+      
+      // Users can update their own profile
+      allow update: if request.auth != null && request.auth.uid == userId;
+      
+      // Prevent deletion of user profiles
+      allow delete: if false;
+    }
+    
+    // Sessions Collection (if using custom session management)
+    match /sessions/{sessionId} {
+      // Only the session owner can read their session
+      allow read: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid;
+
+      // Sessions can only be created by authenticated users for themselves
+      allow create: if isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid;
+
+      // Sessions can be deleted by owner or admin
+      allow delete: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || isAdmin());
+
+      // No updates allowed to sessions
+      allow update: if false;
+    }
+
+    // Notifications Collection
+    match /notifications/{notificationId} {
+      // Users can read their own notifications
+      allow read: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid;
+
+      // Users can update their own notifications (for marking as read)
+      allow update: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid &&
+        // Only allow updating the 'read' field
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+
+      // Only admins can create notifications
+      allow create: if isAdmin();
+
+      // Only admins can delete notifications
+      allow delete: if isAdmin();
+    }
+
+    // Clients Collection (Medical Practices)
+    match /clients/{clientId} {
+      // Admins can read all clients
+      allow read: if isAdmin();
+
+      // Admins can create/update/delete clients
+      allow write: if isAdmin();
+
+      // Medical practice users can read their own client document
+      allow read: if isAuthenticated() &&
+        request.auth.token.clientId == clientId;
+
+      // Medical practice users can update their own profile (limited fields)
+      allow update: if isAuthenticated() &&
+        request.auth.token.clientId == clientId &&
+        // Only allow updating specific fields
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'phone', 'updatedAt']) &&
+        // Ensure clientId doesn't change
+        request.resource.data.get('clientId', '') == resource.data.get('clientId', '');
+    }
+
+    // Practice Sessions Collection
+    match /practiceSessions/{sessionId} {
+      // Only the session owner can read their session
+      allow read: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid;
+
+      // Sessions can only be created by authenticated users for themselves
+      allow create: if isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid;
+
+      // Sessions can be deleted by owner or admin
+      allow delete: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || isAdmin());
+
+      // Sessions can be updated by owner (for lastActivityAt)
+      allow update: if isAuthenticated() &&
+        resource.data.userId == request.auth.uid;
+    }
+
+    // Medical Practice Logs Collection
+    match /medicalPracticeLogs/{logId} {
+      // Anyone authenticated can create logs
+      allow create: if isAuthenticated();
+
+      // Only admins can read logs
+      allow read: if isAdmin();
+
+      // Never allow updates or deletes (immutable logs)
+      allow update, delete: if false;
+    }
+
+    // PHI and sensitive collections - deny all client SDK access
+    // These collections are accessed only via Admin SDK (server-side)
+    match /intakeTokens/{doc} { allow read, write: if false; }
+    match /mfaCodes/{doc} { allow read, write: if false; }
+    match /adminSessions/{doc} { allow read, write: if false; }
+    match /internalUserSessions/{doc} { allow read, write: if false; }
+    match /externalUserSessions/{doc} { allow read, write: if false; }
+    match /attorneySessions/{doc} { allow read, write: if false; }
+    match /passwordResetTokens/{doc} { allow read, write: if false; }
+    match /externalUsers/{doc} { allow read, write: if false; }
+    match /internalUsers/{doc} { allow read, write: if false; }
+    match /attorneys/{doc} { allow read, write: if false; }
+    match /trustedDevices/{doc} { allow read, write: if false; }
+    match /caseSubmissions/{doc} { allow read, write: if false; }
+    match /caseSubmissionLogs/{doc} { allow read, write: if false; }
+    match /externalCompanies/{doc} { allow read, write: if false; }
+    match /extensionConfigs/{doc} { allow read, write: if false; }
+
+    // Default deny all other access
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,60 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Location Directory",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "color_mksf51ky",
+              "title": "Location",
+              "type": "status"
+            },
+            {
+              "id": "status",
+              "title": "Status",
+              "type": "status"
+            },
+            {
+              "id": "color_mkswq93n",
+              "title": "Internal/External",
+              "type": "status"
+            },
+            {
+              "id": "text_mksff9xn",
+              "title": "Phone number",
+              "type": "text"
+            },
+            {
+              "id": "date4",
+              "title": "Date",
+              "type": "date"
+            },
+            {
+              "id": "board_relation_mksf56xf",
+              "title": "Company Directory",
+              "type": "board_relation"
+            },
+            {
+              "id": "text_mksmjbpx",
+              "title": "Address",
+              "type": "text"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Group Title",
+              "id": "topics"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "66ac4fb3-e3fd-9f1b-a8d5-9a9c8bd4e60a"
+    }
+  }

@@ -1,0 +1,147 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Appointments",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "subtasks_mkt51ta4",
+              "title": "Subitems",
+              "type": "subtasks"
+            },
+            {
+              "id": "person",
+              "title": "Person",
+              "type": "people"
+            },
+            {
+              "id": "status",
+              "title": "Status",
+              "type": "status"
+            },
+            {
+              "id": "color_mksd1wxp",
+              "title": "Reviewed by Dr. M",
+              "type": "status"
+            },
+            {
+              "id": "color_mksenkeh",
+              "title": "Appointment Type",
+              "type": "status"
+            },
+            {
+              "id": "date4",
+              "title": "Appt Date",
+              "type": "date"
+            },
+            {
+              "id": "board_relation_mksweb6b",
+              "title": "Location Directory",
+              "type": "board_relation"
+            },
+            {
+              "id": "board_relation_mksf3whm",
+              "title": "link to Scheduling Request",
+              "type": "board_relation"
+            },
+            {
+              "id": "file_mksxd8na",
+              "title": "Record",
+              "type": "file"
+            },
+            {
+              "id": "file_mksxwm7n",
+              "title": "Bill",
+              "type": "file"
+            },
+            {
+              "id": "file_mkt21ejx",
+              "title": "Procedure Ordered",
+              "type": "file"
+            },
+            {
+              "id": "lookup_mkswxfrp",
+              "title": "Internal/External",
+              "type": "mirror"
+            },
+            {
+              "id": "board_relation_mksdrrb8",
+              "title": "Patient",
+              "type": "board_relation"
+            },
+            {
+              "id": "text_mksev8nd",
+              "title": "Procedure",
+              "type": "text"
+            },
+            {
+              "id": "lookup_mksewqat",
+              "title": "Policy Limits",
+              "type": "mirror"
+            },
+            {
+              "id": "color_mksemr9p",
+              "title": "Record Sent",
+              "type": "status"
+            },
+            {
+              "id": "color_mkseb4xr",
+              "title": "Note Locked",
+              "type": "status"
+            },
+            {
+              "id": "text_mksmxe3j",
+              "title": "CaseID",
+              "type": "text"
+            },
+            {
+              "id": "pulse_log_mksmkv55",
+              "title": "Creation log",
+              "type": "creation_log"
+            },
+            {
+              "id": "pulse_updated_mksmwq0v",
+              "title": "Last updated",
+              "type": "last_updated"
+            },
+            {
+              "id": "board_relation_mkt9v2x6",
+              "title": "link to Subitems of Scheduling",
+              "type": "board_relation"
+            },
+            {
+              "id": "date_mktmzq28",
+              "title": "Appointment_created_date",
+              "type": "date"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Appointment",
+              "id": "topics"
+            },
+            {
+              "title": "Apppointment Scheduled",
+              "id": "group_mksdaaw0"
+            },
+            {
+              "title": "Appointment Completed",
+              "id": "group_title"
+            },
+            {
+              "title": "No Show",
+              "id": "group_mkse53fc"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "2c04a766-64dc-978d-bd16-1c07706c4571"
+    }
+  }

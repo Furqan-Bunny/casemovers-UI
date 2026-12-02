@@ -1,0 +1,177 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Scheduling",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "subtasks_mksfcqra",
+              "title": "Subitems",
+              "type": "subtasks"
+            },
+            {
+              "id": "board_relation_mksdc9g2",
+              "title": "Case Name",
+              "type": "board_relation"
+            },
+            {
+              "id": "lookup_mksm77s1",
+              "title": "Referral Source",
+              "type": "mirror"
+            },
+            {
+              "id": "board_relation_mksmamnh",
+              "title": "link to Orders/Procedures",
+              "type": "board_relation"
+            },
+            {
+              "id": "board_relation_mktaphjr",
+              "title": "Linked Appointments",
+              "type": "board_relation"
+            },
+            {
+              "id": "color_mksmbwsn",
+              "title": "Provider",
+              "type": "status"
+            },
+            {
+              "id": "date_mksee0dw",
+              "title": "Initial Requested Scheduling Time",
+              "type": "date"
+            },
+            {
+              "id": "status",
+              "title": "Status",
+              "type": "status"
+            },
+            {
+              "id": "color_mkswxsmz",
+              "title": "Appointment to Schedule",
+              "type": "status"
+            },
+            {
+              "id": "color_mksd8j2v",
+              "title": "Authorization",
+              "type": "status"
+            },
+            {
+              "id": "color_mksefn4w",
+              "title": "Chrono/Klara Prep",
+              "type": "status"
+            },
+            {
+              "id": "board_relation_mkswev24",
+              "title": "Location Directory",
+              "type": "board_relation"
+            },
+            {
+              "id": "lookup_mkswspft",
+              "title": "Internal/External",
+              "type": "mirror"
+            },
+            {
+              "id": "person",
+              "title": "Scheduled By",
+              "type": "people"
+            },
+            {
+              "id": "multiple_person_mkt9n56k",
+              "title": "Requested By",
+              "type": "people"
+            },
+            {
+              "id": "date_mksewc2e",
+              "title": "Attempt #1",
+              "type": "date"
+            },
+            {
+              "id": "date_mksez1q6",
+              "title": "Attempt #2",
+              "type": "date"
+            },
+            {
+              "id": "date_mksegxre",
+              "title": "Attempt #3",
+              "type": "date"
+            },
+            {
+              "id": "date_mkt06e8g",
+              "title": "Attempt #4",
+              "type": "date"
+            },
+            {
+              "id": "button_mksesv",
+              "title": "Call Attempt",
+              "type": "button"
+            },
+            {
+              "id": "button_mksfj13z",
+              "title": "ffaff",
+              "type": "button"
+            },
+            {
+              "id": "date4",
+              "title": "Appointment Date",
+              "type": "date"
+            },
+            {
+              "id": "text_mksea0p2",
+              "title": "AppointmentID",
+              "type": "text"
+            },
+            {
+              "id": "date_mksfx612",
+              "title": "Date Scheduled",
+              "type": "date"
+            },
+            {
+              "id": "board_relation_mksfy6d0",
+              "title": "Appointments",
+              "type": "board_relation"
+            },
+            {
+              "id": "pulse_log_mksevwvw",
+              "title": "Creation log",
+              "type": "creation_log"
+            },
+            {
+              "id": "pulse_updated_mkse6nqz",
+              "title": "Last updated",
+              "type": "last_updated"
+            },
+            {
+              "id": "text_mksmg1ej",
+              "title": "CaseID",
+              "type": "text"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Scheduling Needed",
+              "id": "topics"
+            },
+            {
+              "title": "Scheduling in Progress",
+              "id": "group_title"
+            },
+            {
+              "title": "Scheduled",
+              "id": "group_mksdmqk5"
+            },
+            {
+              "title": "Conversion Lost",
+              "id": "group_mksdz1nn"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "b52cfeef-f14c-901f-8ef1-c3d8d1d6daa4"
+    }
+  }

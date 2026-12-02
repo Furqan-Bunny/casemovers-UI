@@ -1,0 +1,94 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Company Directory",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "subtasks_mkszzeec",
+              "title": "Subitems",
+              "type": "subtasks"
+            },
+            {
+              "id": "formula_mksdqxhs",
+              "title": "Company Abbreviation",
+              "type": "formula"
+            },
+            {
+              "id": "status",
+              "title": "Type",
+              "type": "status"
+            },
+            {
+              "id": "status5",
+              "title": "Relationship Status",
+              "type": "status"
+            },
+            {
+              "id": "link_mksdexr7",
+              "title": "Website URL",
+              "type": "link"
+            },
+            {
+              "id": "phone",
+              "title": "Phone",
+              "type": "phone"
+            },
+            {
+              "id": "email",
+              "title": "Email",
+              "type": "email"
+            },
+            {
+              "id": "text_mksdpntv",
+              "title": "Address",
+              "type": "text"
+            },
+            {
+              "id": "board_relation_mksdj59f",
+              "title": "Primary Contact",
+              "type": "board_relation"
+            },
+            {
+              "id": "pulse_updated_mksd353p",
+              "title": "Last updated",
+              "type": "last_updated"
+            },
+            {
+              "id": "date_mksd9egt",
+              "title": "Date Added",
+              "type": "date"
+            },
+            {
+              "id": "date",
+              "title": "Next interaction",
+              "type": "date"
+            },
+            {
+              "id": "text4",
+              "title": "Notes",
+              "type": "text"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Active",
+              "id": "topics"
+            },
+            {
+              "title": "Inactive (Not currently working with)",
+              "id": "group_mksd54wf"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "2d2321d0-1400-91d0-9fed-1b37923a5cd6"
+    }
+  }

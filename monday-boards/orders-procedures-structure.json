@@ -1,0 +1,120 @@
+{
+    "data": {
+      "boards": [
+        {
+          "name": "Orders/Procedures",
+          "columns": [
+            {
+              "id": "name",
+              "title": "Name",
+              "type": "name"
+            },
+            {
+              "id": "board_relation_mksdrrb8",
+              "title": "Patient",
+              "type": "board_relation"
+            },
+            {
+              "id": "person",
+              "title": "Ordered By",
+              "type": "people"
+            },
+            {
+              "id": "date_mktmbwbj",
+              "title": "Ordered Date",
+              "type": "date"
+            },
+            {
+              "id": "status",
+              "title": "Status",
+              "type": "status"
+            },
+            {
+              "id": "color_mksenkeh",
+              "title": "Order Type",
+              "type": "status"
+            },
+            {
+              "id": "color_mktk9jdw",
+              "title": "Frequency",
+              "type": "status"
+            },
+            {
+              "id": "color_mktkf2k1",
+              "title": "Duration",
+              "type": "status"
+            },
+            {
+              "id": "color_mktm6w3q",
+              "title": "Diagnoses",
+              "type": "status"
+            },
+            {
+              "id": "dropdown_mkt5v59x",
+              "title": "Procedures",
+              "type": "dropdown"
+            },
+            {
+              "id": "color_mksd1wxp",
+              "title": "Reviewed by Dr. M",
+              "type": "status"
+            },
+            {
+              "id": "board_relation_mkt9705n",
+              "title": "Location",
+              "type": "board_relation"
+            },
+            {
+              "id": "lookup_mksewqat",
+              "title": "Policy Limits",
+              "type": "mirror"
+            },
+            {
+              "id": "text_mksmhs67",
+              "title": "CaseID",
+              "type": "text"
+            },
+            {
+              "id": "board_relation_mkt9f461",
+              "title": "Scheduling Request",
+              "type": "board_relation"
+            },
+            {
+              "id": "pulse_log_mkt9p6m1",
+              "title": "Creation log",
+              "type": "creation_log"
+            }
+          ],
+          "groups": [
+            {
+              "title": "Procedure Request",
+              "id": "topics"
+            },
+            {
+              "title": "Authorization Needed",
+              "id": "group_mksp1x1n"
+            },
+            {
+              "title": "Scheduling in Progress",
+              "id": "group_mkt3908c"
+            },
+            {
+              "title": "Apppointment Scheduled",
+              "id": "group_mksdaaw0"
+            },
+            {
+              "title": "Appointment Completed",
+              "id": "group_title"
+            },
+            {
+              "title": "No Show",
+              "id": "group_mkse53fc"
+            }
+          ]
+        }
+      ]
+    },
+    "extensions": {
+      "request_id": "04a5814f-0a62-9b9f-b9a8-84094f4b01cd"
+    }
+  }
