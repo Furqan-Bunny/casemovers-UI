@@ -274,3 +274,16 @@
   .cm-dots > span { opacity: .6; }
   .cm-loader-label::after { content: '...'; }
 }
+
+/* Rich text (updates/replies) — editor and rendered bodies share these rules. */
+.cm-rich > * + * { margin-top: .4rem; }
+.cm-rich p:empty { min-height: 1.25rem; }
+.cm-rich ul { list-style: disc; padding-left: 1.25rem; }
+.cm-rich ol { list-style: decimal; padding-left: 1.25rem; }
+.cm-rich li + li { margin-top: .15rem; }
+.cm-rich blockquote { border-left: 3px solid hsl(var(--border)); padding: .1rem 0 .1rem .75rem; color: rgb(71 85 105); }
+.cm-rich a { color: rgb(13 116 128); text-decoration: underline; text-underline-offset: 2px; }
+.cm-rich b { font-weight: 600; color: rgb(15 23 42); }
+.cm-rich code { border-radius: .25rem; background: rgb(241 245 249); padding: 0 .25rem; font-size: .8125rem; }
+.cm-rich .mention { display: inline-block; border-radius: .3rem; background: rgb(239 246 255); padding: 0 .3rem; font-weight: 500; color: rgb(29 78 216); white-space: nowrap; }
+.cm-rich .mention[data-me="true"] { background: rgb(255 251 235); color: rgb(146 64 14); }
