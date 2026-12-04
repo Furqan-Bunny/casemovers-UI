@@ -24,6 +24,7 @@ import {
 } from '../../_mock/setup';
 
 import { Loader } from '@/components/ui/loader';
+import { liveFetch } from '../live-api';
 import { DropLine, DropZone, dragSource, dropTarget, placeKey, useDnd, type DragPayload, type DropPos } from '@/components/builder/dnd';
 /* ---------------- helpers shared with the list page ---------------- */
 
@@ -65,9 +66,46 @@ export function countdown(ms: number) {
   return d ? `${d}d ${h}h ${mm}m` : h ? `${h}h ${mm}m` : `${mm}m`;
 }
 
-export function allFields(source: SetupReport['source'], boards: string[]): ReportField[] {
-  return [...(source !== 'portal' ? mondayFields(boards) : []), ...(source !== 'monday' ? PORTAL_FIELDS : [])];
+/** Live mode: a practice's Monday boards (boards + board_columns in the AWS database). */
+export interface ReportBoardDef { slug: string; name: string; columns: { id: string; title: string; type: string; options?: string[]; money?: boolean }[] }
+/** A report that carries its practice's board definitions (live mode). Without defs the sample boards are used. */
+export type WithDefs = { defs?: ReportBoardDef[] };
+/** A field; live fields also carry status labels and whether the number is money. */
+export type LiveField = ReportField & { options?: string[]; money?: boolean };
+/** Live mode: a report run on the AWS data (report-run.ts). Rows are keyed by field key. */
+export interface LiveResult {
+  total: number; truncated: boolean; rows: Record<string, any>[]; values?: Record<string, string[]>;
+  chart: { data: { label: string; value: number }[]; groupLabel: string; valueLabel: string; money: boolean };
 }
+
+function liveFields(slugs: string[], defs: ReportBoardDef[]): LiveField[] {
+  return defs.filter(b => slugs.includes(b.slug)).flatMap(b =>
+    b.columns.map(c => ({ key: `${b.slug}:${c.id}`, label: c.title, type: c.type, source: 'monday' as const, group: b.name, board: b.slug, options: c.options, money: c.money })));
+}
+
+/** Fields for a source. Live mode passes `defs` and the server's `portal` fields; mock mode uses the sample lists. */
+export function allFields(source: SetupReport['source'], boards: string[], defs?: ReportBoardDef[], portal?: LiveField[]): LiveField[] {
+  return [...(source !== 'portal' ? (defs ? liveFields(boards, defs) : mondayFields(boards)) : []), ...(source !== 'monday' ? (portal ?? (defs ? [] : PORTAL_FIELDS)) : [])];
+}
+
+/** Live mode: the parts of a report that change its rows (sent to the server). */
+export const specOf = (r: SetupReport) => ({ source: r.source, boards: r.boards, fields: r.fields, filters: r.filters, groupBy: r.groupBy, sort: r.sort, timezone: r.schedule.timezone });
+
+/** Deterministic sample value for a live column (no Monday data in the preview). */
+function sampleValue(type: string, colId: string, i: number): any {
+  const s = seededNum(i * 31 + colId.length * 7);
+  switch (type) {
+    case 'name': return ['Elena Duarte', 'Marcus Webb', 'Priya Shah', 'Tom Alvarez', 'Grace Kim', 'Noah Brooks'][i % 6] + ` #${100 + i}`;
+    case 'status': return ['New referral', 'In treatment', 'Discharged', 'Settled', 'Closed'][Math.floor(s * 5)];
+    case 'date': return new Date(2026, 8 + Math.floor(s * 3), 1 + Math.floor(seededNum(i + 3) * 28)).toISOString();
+    case 'numbers': return Math.round(200 + s * 9800);
+    case 'people': return ['Dr. Raman', 'Dr. Ortiz', 'Dr. Chen'][i % 3];
+    case 'checkbox': return s > 0.5;
+    case 'file': return s > 0.4 ? 'report.pdf' : '';
+    default: return ['Mercer & Associates', 'Harbor Legal Group', 'Walk-in', 'Google'][Math.floor(s * 4)];
+  }
+}
+function seededNum(n: number) { const x = Math.sin(n * 9301 + 49297) * 233280; return x - Math.floor(x); }
 
 const OPS: Record<string, { id: string; label: string; value: 'none' | 'text' | 'number' | 'date' | 'range' | 'multi' }[]> = {
   text: [
@@ -144,13 +182,15 @@ const PORTAL_SAMPLE = (i: number) => ({
 });
 
 /** Rows the report would produce, keyed by field key. */
-export function reportRows(r: Pick<SetupReport, 'source' | 'boards' | 'filters' | 'sort' | 'fields'>) {
-  const fields = allFields(r.source, r.boards);
+export function reportRows(r: Pick<SetupReport, 'source' | 'boards' | 'filters' | 'sort' | 'fields'> & WithDefs) {
+  const fields = allFields(r.source, r.boards, r.defs);
   const board = r.source === 'portal' ? null : r.boards[0];
-  const base = board ? boardRows(board) : Array.from({ length: 60 }, (_, i) => ({ id: `pt${i}` }));
+  const def = board && r.defs ? r.defs.find(b => b.slug === board) : undefined;
+  const base: Record<string, any>[] = board && !r.defs ? boardRows(board) : Array.from({ length: 60 }, (_, i) => ({ id: `pt${i}` }));
   let rows = base.map((row, i) => {
     const out: Record<string, any> = { id: row.id };
-    if (board) BOARDS.find(b => b.slug === board)!.columns.forEach(c => { out[`${board}:${c.id}`] = row[c.id]; });
+    if (def) def.columns.forEach(c => { out[`${board}:${c.id}`] = sampleValue(c.type, c.id, i); });
+    else if (board) BOARDS.find(b => b.slug === board)?.columns.forEach(c => { out[`${board}:${c.id}`] = row[c.id]; });
     if (r.source !== 'monday') Object.assign(out, PORTAL_SAMPLE(i));
     return out;
   });
@@ -170,8 +210,8 @@ export function reportRows(r: Pick<SetupReport, 'source' | 'boards' | 'filters' 
   return rows;
 }
 
-export function chartData(r: Pick<SetupReport, 'source' | 'boards' | 'filters' | 'sort' | 'fields' | 'groupBy'>, rows = reportRows(r)) {
-  const fields = allFields(r.source, r.boards);
+export function chartData(r: Pick<SetupReport, 'source' | 'boards' | 'filters' | 'sort' | 'fields' | 'groupBy'> & WithDefs, rows = reportRows(r)) {
+  const fields = allFields(r.source, r.boards, r.defs);
   const numeric = r.fields.map(f => fields.find(x => x.key === f.key)).find(f => f?.type === 'numbers');
   const groupKey = r.groupBy || r.fields.map(f => fields.find(x => x.key === f.key)).find(f => f && ['status', 'text', 'dropdown', 'people'].includes(f.type))?.key;
   const groups = new Map<string, number>();
@@ -216,20 +256,29 @@ export function ReportChart({ type, data, money, height = 260 }: { type: SetupRe
 
 const MONEY_FIELD = /charge|billed|paid|amount|balance|usd|\$/i;
 
-export function cellOut(v: any, type?: string, label?: string) {
+export function cellOut(v: any, type?: string, label?: string, money?: boolean) {
   if (v === undefined || v === null || v === '') return '—';
-  if (type === 'date') return new Date(v).toLocaleDateString('en-US');
-  if (type === 'numbers') return label && MONEY_FIELD.test(label) && !Number.isNaN(Number(v)) ? fmtMoney(Number(v)) : String(v);
+  if (type === 'date') {
+    // Plain dates (YYYY-MM-DD) are calendar days: show them as-is, not shifted by the browser's timezone.
+    const m = typeof v === 'string' && /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+    return m ? `${Number(m[2])}/${Number(m[3])}/${m[1]}` : new Date(v).toLocaleDateString('en-US');
+  }
+  if (type === 'numbers') return (money ?? (!!label && MONEY_FIELD.test(label))) && !Number.isNaN(Number(v)) ? fmtMoney(Number(v)) : String(v);
   if (type === 'checkbox') return v ? 'Yes' : 'No';
   return String(v);
 }
 
-export function toCsv(r: SetupReport) {
-  const fields = allFields(r.source, r.boards);
+/** CSV of a report. Live mode passes the rows from the server and its portal fields. */
+export function toCsv(r: SetupReport & WithDefs, rows?: Record<string, any>[], portal?: LiveField[]) {
+  const fields = allFields(r.source, r.boards, r.defs, portal);
   const cols = r.fields.map(f => ({ ...f, def: fields.find(x => x.key === f.key) }));
   const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
   const head = cols.map(c => esc(c.rename || c.def?.label || c.key)).join(',');
-  const body = reportRows(r).map(row => cols.map(c => esc(cellOut(row[c.key], c.def?.type, c.def?.label))).join(','));
+  const body = (rows ?? reportRows(r)).map(row => cols.map(c => {
+    const v = row[c.key];
+    // Live: numbers stay plain in the CSV so spreadsheets can sum them.
+    return esc(rows && c.def?.type === 'numbers' && v !== null && v !== undefined ? String(v) : cellOut(v, c.def?.type, c.def?.label, c.def?.money));
+  }).join(','));
   return [head, ...body].join('\n');
 }
 
@@ -243,13 +292,17 @@ export function blankReport(practiceId: string): SetupReport {
   };
 }
 
-export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, onSave, onCancel, variant = 'dialog' }: {
+export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, onSave, onCancel, variant = 'dialog', boardDefs, live }: {
   initial: SetupReport; isEdit: boolean; role: 'admin' | 'medical'; boardsAvailable: string[]; saving: boolean; onSave: (r: SetupReport) => void; onCancel: () => void;
   /** 'page' renders a full page with a sticky action bar instead of a dialog. */
   variant?: 'dialog' | 'page';
+  /** Live mode: the practice's boards (boards + board_columns). */
+  boardDefs?: ReportBoardDef[];
+  /** Live mode: the practice and the portal fields; the preview runs the report on the AWS data. */
+  live?: { clientId: string; portalFields: LiveField[] };
 }) {
   const isPage = variant === 'page';
-  const [r, setR] = React.useState<SetupReport>(initial);
+  const [r, setR] = React.useState<SetupReport & WithDefs>(() => (boardDefs ? { ...initial, defs: boardDefs } : initial));
   const [tab, setTab] = React.useState('basic');
   const [fieldQ, setFieldQ] = React.useState('');
   const [recipientsText, setRecipientsText] = React.useState(initial.schedule.recipients.join(', '));
@@ -257,10 +310,30 @@ export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, 
   const set = (p: Partial<SetupReport>) => setR(x => ({ ...x, ...p }));
   const setS = (p: Partial<SetupReport['schedule']>) => setR(x => ({ ...x, schedule: { ...x.schedule, ...p } }));
 
-  const fields = allFields(r.source, r.boards);
+  const fields = allFields(r.source, r.boards, r.defs, live?.portalFields);
   const fieldDef = (k: string) => fields.find(f => f.key === k);
-  const rows = React.useMemo(() => reportRows(r), [r]);
-  const chart = React.useMemo(() => chartData(r, rows), [r, rows]);
+  // Live: rows come from the server (report-run.ts), refreshed shortly after the report changes.
+  const specKey = live ? JSON.stringify(specOf(r)) : '';
+  const [liveRes, setLiveRes] = React.useState<LiveResult | null>(null);
+  const [liveBusy, setLiveBusy] = React.useState(false);
+  const [liveErr, setLiveErr] = React.useState('');
+  React.useEffect(() => {
+    if (!live) return;
+    const spec = JSON.parse(specKey);
+    if (!spec.fields.length) { setLiveRes(null); setLiveErr(''); return; }
+    let stale = false;
+    const t = setTimeout(() => {
+      setLiveBusy(true);
+      liveFetch<LiveResult>(`/reports/preview?client=${encodeURIComponent(live.clientId)}&spec=${encodeURIComponent(specKey)}`)
+        .then(res => { if (!stale) { setLiveRes(res); setLiveErr(''); } })
+        .catch(e => { if (!stale) setLiveErr(e instanceof Error ? e.message : 'Could not load the preview.'); })
+        .finally(() => { if (!stale) setLiveBusy(false); });
+    }, 350);
+    return () => { stale = true; clearTimeout(t); };
+  }, [live, specKey]);
+  const rows = React.useMemo(() => (live ? liveRes?.rows ?? [] : reportRows(r)), [live, liveRes, r]);
+  const total = live ? liveRes?.total ?? 0 : rows.length;
+  const chart = React.useMemo(() => (live ? liveRes?.chart ?? { data: [], groupLabel: 'None', valueLabel: 'Count', money: false } : chartData(r, rows)), [live, liveRes, r, rows]);
   const recipients = recipientsText.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
   const badEmails = recipients.filter(e => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e));
 
@@ -391,7 +464,7 @@ export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, 
                       <p className="mt-2 text-sm text-muted-foreground">This practice may not have Monday.com boards set up yet.</p>
                     ) : (
                       <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                        {BOARDS.filter(b => boardsAvailable.includes(b.slug)).map(b => {
+                        {(boardDefs ?? BOARDS).filter(b => boardsAvailable.includes(b.slug)).map(b => {
                           const on = r.boards.includes(b.slug);
                           return (
                             <label key={b.slug} className={cn('flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-sm', on && 'border-secondary-300 bg-secondary-50/60')}>
@@ -478,7 +551,7 @@ export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, 
                   {r.filters.length === 0 && <p className="text-sm text-muted-foreground">No filters. Every row is included.</p>}
                   <ul className="space-y-2">
                     {r.filters.map((f, i) => (
-                      <FilterRow key={f.id} f={f} fields={fields} rowsForOptions={rows} index={i}
+                      <FilterRow key={f.id} f={f} fields={fields} rowsForOptions={rows} seen={liveRes?.values?.[f.field]} index={i}
                         onChange={p => set({ filters: r.filters.map(x => (x.id === f.id ? { ...x, ...p } : x)) })}
                         onRemove={() => set({ filters: r.filters.filter(x => x.id !== f.id) })} />
                     ))}
@@ -606,8 +679,10 @@ export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, 
               <p className="font-medium">{r.name || 'Untitled report'}</p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {scheduleText({ ...r.schedule, recipients })}{r.schedule.enabled && ` to ${recipients.length} recipient${recipients.length === 1 ? '' : 's'}`} ·{' '}
-                <span className="tabular">{rows.length}</span> rows · {r.filters.filter(f => f.field).length} filters
+                <span className="tabular">{total}</span> rows · {r.filters.filter(f => f.field).length} filters
+                {live && liveBusy && <Loader className="ml-1.5 inline h-3 w-3 align-[-2px]" />}
               </p>
+              {live && liveErr && <p className="mt-1 text-xs text-rose-700">{liveErr}</p>}
             </div>
             {r.fields.length === 0 ? (
               <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed bg-card p-8 text-center text-sm text-muted-foreground">Pick boards and fields to see the report.</div>
@@ -625,13 +700,13 @@ export function ReportBuilder({ initial, isEdit, role, boardsAvailable, saving, 
                   <tbody>
                     {rows.slice(0, 12).map(row => (
                       <tr key={row.id} className="border-t">
-                        {r.fields.map(f => <td key={f.key} className="whitespace-nowrap px-3 py-1.5 tabular">{cellOut(row[f.key], fieldDef(f.key)?.type, fieldDef(f.key)?.label)}</td>)}
+                        {r.fields.map(f => <td key={f.key} className="whitespace-nowrap px-3 py-1.5 tabular">{cellOut(row[f.key], fieldDef(f.key)?.type, fieldDef(f.key)?.label, fieldDef(f.key)?.money)}</td>)}
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {rows.length > 12 && <p className="border-t px-3 py-2 text-xs text-muted-foreground">Showing 12 of <span className="tabular">{rows.length}</span> rows</p>}
-                {rows.length === 0 && <p className="px-3 py-6 text-center text-xs text-muted-foreground">No rows match these filters.</p>}
+                {total > 12 && <p className="border-t px-3 py-2 text-xs text-muted-foreground">Showing 12 of <span className="tabular">{total}</span> rows</p>}
+                {total === 0 && !(live && (liveBusy || !liveRes)) && <p className="px-3 py-6 text-center text-xs text-muted-foreground">No rows match these filters.</p>}
               </div>
             )}
           </div>
@@ -652,11 +727,13 @@ function PageShell({ className, children }: { className?: string; children: Reac
   return <div className={className}>{children}</div>;
 }
 
-function FilterRow({ f, fields, rowsForOptions, onChange, onRemove, index }: { f: ReportFilter; fields: ReportField[]; rowsForOptions: Record<string, any>[]; onChange: (p: Partial<ReportFilter>) => void; onRemove: () => void; index: number }) {
+function FilterRow({ f, fields, rowsForOptions, seen, onChange, onRemove, index }: { f: ReportFilter; fields: LiveField[]; rowsForOptions: Record<string, any>[]; seen?: string[]; onChange: (p: Partial<ReportFilter>) => void; onRemove: () => void; index: number }) {
   const def = fields.find(x => x.key === f.field);
   const ops = opsFor(def?.type);
   const op = ops.find(o => o.id === f.operator) || ops[0];
-  const opts = React.useMemo(() => (op.value === 'multi' ? Array.from(new Set(rowsForOptions.map(r => r[f.field]).filter(v => v !== undefined && v !== ''))).map(String).sort() : []), [op.value, rowsForOptions, f.field]);
+  // Status labels come from the board column (live); otherwise the values seen in the rows.
+  const opts = React.useMemo(() => (op.value !== 'multi' ? [] : def?.options?.length ? Array.from(new Set([...def.options, ...f.value.split(',').filter(Boolean)]))
+    : Array.from(new Set([...(seen ?? []), ...rowsForOptions.map(r => r[f.field]).filter(v => v !== undefined && v !== null && v !== ''), ...f.value.split(',').filter(Boolean)])).map(String).sort()), [op.value, rowsForOptions, seen, f.field, def, f.value]);
   const groups = fields.reduce<Record<string, ReportField[]>>((a, x) => ((a[x.group] ||= []).push(x), a), {});
   const selected = f.value.split(',').filter(Boolean);
   return (

@@ -24,16 +24,38 @@ import { CLIENTS, MONDAY_BOARDS, BOARD_PURPOSES, guessPurpose, OAUTH_APPS, type 
 import { DASHBOARDS, fmtDate, fmtDateTime } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { Field, InfoRow, StatusBadge, useConfirm, SAVED } from './shared';
+import { useLiveAction } from '../live-api';
+import type { MondayPageData } from '@/lib/v2/repo/clients-types';
 
 import { Loader } from '@/components/ui/loader';
 /* ---------- per-client mock state ---------- */
 
 interface ClientMonday {
-  apiKey: string; // full key (never shown unless revealed)
+  apiKey: string; // full key (never shown unless revealed). Live mode: a masked placeholder, the real key never reaches the browser.
   fetched: boolean;
   fetchedAt: string | null;
   selected: Record<string, string>; // boardId -> purpose
   apps: OAuthApp[];
+  boards?: MBoard[]; // live mode: this practice's own boards
+  dashboards?: number;
+}
+
+type LiveApi = {
+  saveKey: (clientId: string, key: string) => Promise<boolean>;
+  refresh: (clientId: string) => Promise<boolean>;
+  saveBoards: (clientId: string, selected: Record<string, string>) => Promise<boolean>;
+  saveApp: (clientId: string, appId: string | null, body: Record<string, unknown>) => Promise<boolean>;
+  removeApp: (clientId: string, appId: string) => Promise<boolean>;
+};
+
+function fromLive(live: MondayPageData): Record<string, ClientMonday> {
+  return Object.fromEntries(live.clients.map(c => {
+    const m = live.monday[c.id];
+    return [c.id, {
+      apiKey: m?.hasApiKey ? (m.apiKeyLast4 ? `••••••••${m.apiKeyLast4}` : 'Saved (encrypted)') : '',
+      fetched: !!m?.fetched, fetchedAt: m?.fetchedAt ?? null, selected: { ...(m?.selected ?? {}) }, apps: m?.apps ?? [], boards: m?.boards ?? [], dashboards: m?.dashboards ?? 0,
+    } satisfies ClientMonday];
+  }));
 }
 
 function fakeKey(id: string) {
@@ -56,16 +78,26 @@ function initialState(c: PreviewClient): ClientMonday {
 
 const mask = (k: string) => (k.length > 8 ? `${k.slice(0, 4)}…${k.slice(-4)}` : k);
 
-export function MondayConfig() {
-  const [clientId, setClientId] = React.useState<string>('');
-  const [store, setStore] = React.useState<Record<string, ClientMonday>>(() => Object.fromEntries(CLIENTS.map(c => [c.id, initialState(c)])));
+export function MondayConfig({ live, initialClient }: { live?: MondayPageData; initialClient?: string }) {
+  const CLIENTS_: PreviewClient[] = live?.clients ?? CLIENTS;
+  const [clientId, setClientId] = React.useState<string>(() => (live && initialClient && live.clients.some(c => c.id === initialClient) ? initialClient : ''));
+  const [store, setStore] = React.useState<Record<string, ClientMonday>>(() => (live ? fromLive(live) : Object.fromEntries(CLIENTS.map(c => [c.id, initialState(c)]))));
+  React.useEffect(() => { if (live) setStore(fromLive(live)); }, [live]);
+  const run = useLiveAction();
+  const liveApi: LiveApi | undefined = live ? {
+    saveKey: async (id, key) => !!(await run(`/monday/${encodeURIComponent(id)}/api-key`, 'PUT', { apiKey: key }, 'API key saved')),
+    refresh: async id => !!(await run<{ boards: number; columns: number }>(`/monday/${encodeURIComponent(id)}/refresh`, 'POST', {}, r => `Loaded ${r.boards} boards (${r.columns} columns) from the synced copy of Monday.com`)),
+    saveBoards: async (id, selected) => !!(await run(`/monday/${encodeURIComponent(id)}/boards`, 'PUT', { selected }, 'Board selection saved')),
+    saveApp: async (id, appId, body) => !!(await run(appId ? `/monday/${encodeURIComponent(id)}/oauth-apps/${encodeURIComponent(appId)}` : `/monday/${encodeURIComponent(id)}/oauth-apps`, appId ? 'PATCH' : 'POST', body, 'OAuth app saved')),
+    removeApp: async (id, appId) => !!(await run(`/monday/${encodeURIComponent(id)}/oauth-apps/${encodeURIComponent(appId)}`, 'DELETE', undefined, 'App removed')),
+  } : undefined;
   const [detailsOpen, setDetailsOpen] = React.useState(false);
   const [tab, setTab] = React.useState('connection');
-  const client = CLIENTS.find(c => c.id === clientId);
+  const client = CLIENTS_.find(c => c.id === clientId);
   const state = clientId ? store[clientId] : undefined;
   const update = (patch: Partial<ClientMonday>) => setStore(s => ({ ...s, [clientId]: { ...s[clientId], ...patch } }));
 
-  const configuredCount = CLIENTS.filter(c => store[c.id].apiKey).length;
+  const configuredCount = CLIENTS_.filter(c => store[c.id]?.apiKey).length;
   const totalBoards = Object.values(store).reduce((a, s) => a + Object.keys(s.selected).length, 0);
   const totalApps = Object.values(store).reduce((a, s) => a + s.apps.length, 0);
 
@@ -86,8 +118,8 @@ export function MondayConfig() {
       />
 
       <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard label="Clients" value={CLIENTS.length} icon={Building2} tone="slate" />
-        <StatCard label="API key configured" value={configuredCount} icon={KeyRound} tone="teal" hint={`${CLIENTS.length - configuredCount} not configured`} />
+        <StatCard label="Clients" value={CLIENTS_.length} icon={Building2} tone="slate" />
+        <StatCard label="API key configured" value={configuredCount} icon={KeyRound} tone="teal" hint={`${CLIENTS_.length - configuredCount} not configured`} />
         <StatCard label="Boards selected" value={totalBoards} icon={Layers} tone="navy" hint="Across all clients" />
         <StatCard label="Extension OAuth apps" value={totalApps} icon={Plug} tone="amber" />
       </div>
@@ -98,11 +130,11 @@ export function MondayConfig() {
             <Select value={clientId} onValueChange={v => { setClientId(v); setTab('connection'); }}>
               <SelectTrigger><SelectValue placeholder="Choose a client to configure" /></SelectTrigger>
               <SelectContent>
-                {CLIENTS.map(c => (
+                {CLIENTS_.map(c => (
                   <SelectItem key={c.id} value={c.id}>
                     <span className="flex items-center gap-2">
                       {c.name}
-                      {store[c.id].apiKey ? <Badge variant="success" className="py-0 text-[10px]">Configured</Badge> : <Badge variant="neutral" className="py-0 text-[10px]">Not configured</Badge>}
+                      {store[c.id]?.apiKey ? <Badge variant="success" className="py-0 text-[10px]">Configured</Badge> : <Badge variant="neutral" className="py-0 text-[10px]">Not configured</Badge>}
                     </span>
                   </SelectItem>
                 ))}
@@ -137,13 +169,13 @@ export function MondayConfig() {
             ))}
           </TabsList>
           <TabsContent value="connection">
-            <ApiKeyCard key={client.id} client={client} state={state} update={update} onFetched={() => setTab('boards')} />
+            <ApiKeyCard key={client.id} client={client} state={state} update={update} onFetched={() => setTab('boards')} liveApi={liveApi} />
           </TabsContent>
           <TabsContent value="boards">
-            <BoardSelection key={client.id} state={state} update={update} onGoKey={() => setTab('connection')} />
+            <BoardSelection key={client.id} clientId={client.id} state={state} update={update} onGoKey={() => setTab('connection')} liveApi={liveApi} />
           </TabsContent>
           <TabsContent value="oauth">
-            <OAuthAppsManager key={client.id} apps={state.apps} setApps={apps => update({ apps })} />
+            <OAuthAppsManager key={client.id} clientId={client.id} apps={state.apps} setApps={apps => update({ apps })} liveApi={liveApi} />
           </TabsContent>
         </Tabs>
       )}
@@ -155,7 +187,7 @@ export function MondayConfig() {
 
 /* ---------- API key ---------- */
 
-function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClient; state: ClientMonday; update: (p: Partial<ClientMonday>) => void; onFetched: () => void }) {
+function ApiKeyCard({ client, state, update, onFetched, liveApi }: { client: PreviewClient; state: ClientMonday; update: (p: Partial<ClientMonday>) => void; onFetched: () => void; liveApi?: LiveApi }) {
   const [editing, setEditing] = React.useState(!state.apiKey);
   const [draft, setDraft] = React.useState('');
   const [reveal, setReveal] = React.useState(false);
@@ -163,9 +195,17 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
   const [fetching, setFetching] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
-  const shown = editing ? draft : reveal ? state.apiKey : mask(state.apiKey);
+  const shown = editing ? draft : liveApi ? state.apiKey : reveal ? state.apiKey : mask(state.apiKey);
+  const boardCount = liveApi ? state.boards?.length ?? 0 : MONDAY_BOARDS.length;
 
-  const save = () => {
+  const save = async () => {
+    if (liveApi) {
+      setSaving(true);
+      const ok = await liveApi.saveKey(client.id, draft.trim());
+      setSaving(false);
+      if (ok) { setEditing(false); setDraft(''); }
+      return;
+    }
     setSaving(true);
     setTimeout(() => {
       update({ apiKey: draft.trim() });
@@ -176,7 +216,20 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
     }, 600);
   };
 
-  const fetchBoards = () => {
+  const fetchBoards = async () => {
+    if (liveApi) {
+      setFetching(true);
+      if (editing && draft.trim()) {
+        const saved = await liveApi.saveKey(client.id, draft.trim());
+        if (!saved) { setFetching(false); return; }
+        setEditing(false);
+        setDraft('');
+      }
+      const ok = await liveApi.refresh(client.id);
+      setFetching(false);
+      if (ok) onFetched();
+      return;
+    }
     if (editing && draft.trim()) update({ apiKey: draft.trim() });
     setEditing(false);
     setFetching(true);
@@ -202,7 +255,7 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
                 placeholder="Paste API key"
                 className="pr-10 font-mono"
               />
-              <button type="button" onClick={() => setReveal(r => !r)} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted" aria-label={reveal ? 'Hide key' : 'Show key'}>
+              <button type="button" onClick={() => setReveal(r => !r)} disabled={!!liveApi && !editing} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted" aria-label={reveal ? 'Hide key' : 'Show key'}>
                 {reveal ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
               </button>
             </div>
@@ -210,7 +263,7 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
               variant="outline"
               size="icon"
               aria-label="Copy API key"
-              disabled={!state.apiKey || editing}
+              disabled={!state.apiKey || editing || !!liveApi}
               onClick={() => {
                 try { navigator.clipboard?.writeText(state.apiKey); } catch { /* preview */ }
                 setCopied(true);
@@ -237,10 +290,10 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
         </div>
         {state.fetched && state.apiKey && !fetching && (
           <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
-            <CheckCircle2 className="h-4 w-4" /> Connected. {MONDAY_BOARDS.length} boards available. Last fetched {state.fetchedAt ? fmtDateTime(state.fetchedAt) : 'just now'}.
+            <CheckCircle2 className="h-4 w-4" /> Connected. {boardCount} boards available. Last fetched {state.fetchedAt ? fmtDateTime(state.fetchedAt) : 'just now'}.
           </motion.p>
         )}
-        <p className="text-xs text-muted-foreground">Fetch boards saves a changed key first, then asks Monday.com for a fresh board list (bypasses the cache).</p>
+        <p className="text-xs text-muted-foreground">{liveApi ? 'The saved key is never sent back to the browser, so it cannot be shown or copied. Fetch boards saves a changed key first, then loads the boards and columns from the synced copy of the Monday.com account (this page does not call Monday.com).' : 'Fetch boards saves a changed key first, then asks Monday.com for a fresh board list (bypasses the cache).'}</p>
       </div>
     </Section>
   );
@@ -248,8 +301,10 @@ function ApiKeyCard({ client, state, update, onFetched }: { client: PreviewClien
 
 /* ---------- Board selection ---------- */
 
-function BoardSelection({ state, update, onGoKey }: { state: ClientMonday; update: (p: Partial<ClientMonday>) => void; onGoKey: () => void }) {
+function BoardSelection({ clientId, state, update, onGoKey, liveApi }: { clientId: string; state: ClientMonday; update: (p: Partial<ClientMonday>) => void; onGoKey: () => void; liveApi?: LiveApi }) {
   const [refreshing, setRefreshing] = React.useState(false);
+  const [savingBoards, setSavingBoards] = React.useState(false);
+  const allBoards = liveApi ? state.boards ?? [] : MONDAY_BOARDS;
   const selected = state.selected;
   const setSelected = (s: Record<string, string>) => update({ selected: s });
 
@@ -318,11 +373,11 @@ function BoardSelection({ state, update, onGoKey }: { state: ClientMonday; updat
     );
   }
 
-  const chosen = MONDAY_BOARDS.filter(b => selected[b.id]);
+  const chosen = allBoards.filter(b => selected[b.id]);
   return (
     <div className="space-y-4">
       <DataTable
-        data={MONDAY_BOARDS}
+        data={allBoards}
         columns={columns}
         getRowId={b => b.id}
         searchPlaceholder="Search boards…"
@@ -337,8 +392,9 @@ function BoardSelection({ state, update, onGoKey }: { state: ClientMonday; updat
             variant="outline"
             size="sm"
             disabled={refreshing}
-            onClick={() => {
+            onClick={async () => {
               setRefreshing(true);
+              if (liveApi) { await liveApi.refresh(clientId); setRefreshing(false); return; }
               setTimeout(() => {
                 setRefreshing(false);
                 update({ fetchedAt: new Date().toISOString() });
@@ -355,7 +411,7 @@ function BoardSelection({ state, update, onGoKey }: { state: ClientMonday; updat
         id="selected"
         title={`Selected boards (${chosen.length})`}
         description="The purpose tells the portal how to use each board (for example, which board holds cases and which holds contacts)."
-        actions={<Button onClick={() => { SAVED(); }} disabled={chosen.length === 0}><Save className="h-4 w-4" /> Save configuration</Button>}
+        actions={<Button onClick={async () => { if (!liveApi) return SAVED(); setSavingBoards(true); await liveApi.saveBoards(clientId, Object.fromEntries(chosen.map(b => [b.id, selected[b.id]]))); setSavingBoards(false); }} disabled={chosen.length === 0 || savingBoards}>{savingBoards ? <Loader className="h-4 w-4" /> : <Save className="h-4 w-4" />} Save configuration</Button>}
       >
         {chosen.length === 0 ? (
           <p className="text-sm text-muted-foreground">No boards selected. Tick boards in the table above.</p>
@@ -386,7 +442,7 @@ function BoardSelection({ state, update, onGoKey }: { state: ClientMonday; updat
 interface AppForm { appId: string; clientId: string; secret: string; name: string; redirects: string; scopes: string; tokenUrl: string; isDefault: boolean }
 const emptyForm: AppForm = { appId: '', clientId: '', secret: '', name: '', redirects: '', scopes: '', tokenUrl: '', isDefault: false };
 
-function OAuthAppsManager({ apps, setApps }: { apps: OAuthApp[]; setApps: (a: OAuthApp[]) => void }) {
+function OAuthAppsManager({ clientId, apps, setApps, liveApi }: { clientId: string; apps: OAuthApp[]; setApps: (a: OAuthApp[]) => void; liveApi?: LiveApi }) {
   const [editing, setEditing] = React.useState<string | 'new' | null>(null);
   const [form, setForm] = React.useState<AppForm>(emptyForm);
   const [errors, setErrors] = React.useState<Partial<Record<keyof AppForm, string>>>({});
@@ -403,7 +459,7 @@ function OAuthAppsManager({ apps, setApps }: { apps: OAuthApp[]; setApps: (a: OA
   };
   const set = (k: keyof AppForm, v: any) => setForm(f => ({ ...f, [k]: v }));
 
-  const submit = () => {
+  const submit = async () => {
     const e: Partial<Record<keyof AppForm, string>> = {};
     if (!form.appId.trim()) e.appId = 'App ID is required';
     else if (!/^\d+$/.test(form.appId.trim())) e.appId = 'App ID must be a number';
@@ -419,6 +475,14 @@ function OAuthAppsManager({ apps, setApps }: { apps: OAuthApp[]; setApps: (a: OA
     if (first) {
       if (first === 'scopes' || first === 'tokenUrl') setAdvanced(true);
       setTimeout(() => document.getElementById(`oauth-${first}`)?.focus(), 0);
+      return;
+    }
+    if (liveApi) {
+      const ok = await liveApi.saveApp(clientId, editing === 'new' ? null : editing, {
+        appId: form.appId.trim(), name: form.name.trim(), clientId: form.clientId.trim(), clientSecret: form.secret.trim() || undefined,
+        redirectUrls: urls, scopes: form.scopes.trim(), tokenUrl: form.tokenUrl.trim(), isDefault: form.isDefault,
+      });
+      if (ok) setEditing(null);
       return;
     }
     const app: OAuthApp = {
@@ -464,7 +528,10 @@ function OAuthAppsManager({ apps, setApps }: { apps: OAuthApp[]; setApps: (a: OA
                     description: 'Extension users on this app will have to sign in again with the default app. This cannot be undone.',
                     confirmLabel: 'Remove app',
                     destructive: true,
-                    onConfirm: () => { setApps(apps.filter(x => x.appId !== a.appId)); if (editing === a.appId) setEditing(null); toast.success('App removed (preview)'); },
+                    onConfirm: async () => {
+                      if (liveApi) { if (await liveApi.removeApp(clientId, a.appId) && editing === a.appId) setEditing(null); return; }
+                      setApps(apps.filter(x => x.appId !== a.appId)); if (editing === a.appId) setEditing(null); toast.success('App removed (preview)');
+                    },
                   })}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -535,8 +602,8 @@ function OAuthAppsManager({ apps, setApps }: { apps: OAuthApp[]; setApps: (a: OA
 /* ---------- Client details ---------- */
 
 function ClientDetailsDialog({ open, onOpenChange, client, state }: { open: boolean; onOpenChange: (o: boolean) => void; client: PreviewClient; state: ClientMonday }) {
-  const boards = MONDAY_BOARDS.filter(b => state.selected[b.id]);
-  const dashboards = DASHBOARDS.filter(d => d.practiceId === client.id).length;
+  const boards = (state.boards ?? MONDAY_BOARDS).filter(b => state.selected[b.id]);
+  const dashboards = state.dashboards ?? DASHBOARDS.filter(d => d.practiceId === client.id).length;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">

@@ -19,12 +19,16 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { DataTable } from '@/components/data-table/data-table';
 import { rowMatches, type AdvancedFilterState } from '@/components/data-table/advanced-filter';
-import { StatusPill } from '../home-views';
-import { fmtDate, fmtMoney, type PreviewColumn, type PreviewRole } from '../../_mock/data';
+import { fmtDate, fmtMoney, type PreviewBoard, type PreviewColumn, type PreviewRole } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { SAVED_FILTERS, boardFor, type PRow, type RoleCaps, type SavedFilter } from '../../_mock/patient';
-import { FileCell, type PFile } from './file-cell';
+import { FileCell, downloadLiveFile, type PFile } from './file-cell';
+import { LabelPill } from './label-pill';
 import { ActiveFilters, QueryBuilder, activeRules, type QBColumn, type QBState } from './query-builder';
+import { liveFetch, useLiveAction } from '../live-api';
+
+/** Live mode (AWS database): board shape from the viewer's dashboard config + their saved filters. */
+export interface LiveBoardTab { board: PreviewBoard; searchable: string[]; statusOptions: Record<string, string[]>; savedFilters: SavedFilter[] }
 
 const EXTRA_EDITABLE: Record<string, string[]> = {
   patients: ['attorney', 'doi'],
@@ -51,27 +55,32 @@ export function statusOptions(slug: string) {
     : slug === 'records-requests' ? ['Requested', 'Sent', 'Received']
     : ['Paid', 'Pending', 'Partial', 'Funded'];
 }
-const isMoney = (c: PreviewColumn) => /charge|billed|paid|amount/i.test(c.title);
+const isMoney = (c: PreviewColumn) => (c as PreviewColumn & { unit?: string }).unit === '$' || /charge|billed|paid|amount|balance/i.test(c.title);
 const fileName = (slug: string, col: string, i: number) =>
   `${slug === 'billing' ? 'bill' : slug === 'records-requests' ? 'records' : col}_${i + 1}.pdf`;
 
-export function BoardTab({ role, caps, slug, initialRows, practice, patientName }: {
-  role: PreviewRole; caps: RoleCaps; slug: string; initialRows: PRow[]; practice: string; patientName: string;
+export function BoardTab({ role, caps, slug, initialRows, practice, patientName, live }: {
+  role: PreviewRole; caps: RoleCaps; slug: string; initialRows: PRow[]; practice: string; patientName: string; live?: LiveBoardTab;
 }) {
-  const board = boardFor(slug);
+  const run = useLiveAction();
+  const board = live?.board ?? boardFor(slug);
   const cols = board.columns.filter(c => !(c.type === 'board_relation'));
   const fileCols = cols.filter(c => c.type === 'file');
-  const [rows, setRows] = React.useState<PRow[]>(() =>
-    initialRows.map(r => {
+  const prep = React.useCallback((list: PRow[]) =>
+    list.map(r => {
       const out: PRow = { ...r };
       fileCols.forEach(c => {
+        if (live) { out[c.id] = (Array.isArray(r[c.id]) ? r[c.id] : []) as PFile[]; return; }
         const n = Number(r[c.id]) || 0;
         out[c.id] = Array.from({ length: n }, (_, i) => ({ name: fileName(slug, c.id, i), gated: r._gated?.includes(i) })) as PFile[];
       });
       return out;
-    })
-  );
-  const [saved, setSaved] = React.useState<SavedFilter[]>(SAVED_FILTERS[slug] || []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }), [slug, board]);
+  const [rows, setRows] = React.useState<PRow[]>(() => prep(initialRows));
+  React.useEffect(() => { if (live) setRows(prep(initialRows)); }, [live, initialRows, prep]);
+  const initialSaved = live ? live.savedFilters : SAVED_FILTERS[slug] || [];
+  const [saved, setSaved] = React.useState<SavedFilter[]>(initialSaved);
   const [qb, setQb] = React.useState<QBState>({ join: 'and', rules: [] });
   const [qbOpen, setQbOpen] = React.useState(false);
   const [editRow, setEditRow] = React.useState<PRow | null>(null);
@@ -80,32 +89,78 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
 
   // Default saved filter applies once when the tab first opens.
   React.useEffect(() => {
-    const def = (SAVED_FILTERS[slug] || []).find(s => s.isDefault);
+    const def = initialSaved.find(s => s.isDefault);
     if (def) {
       setQb({ join: def.join, rules: def.rules });
       toast.info(`Default filter "${def.name}" applied`, { description: board.name });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, board.name]);
 
-  const canEditRow = (r: PRow) => !caps.readOnly && !r._cross;
-  const editableIds = cols.filter(c => c.type !== 'file' && (c.editable || EXTRA_EDITABLE[slug]?.includes(c.id))).map(c => c.id);
+  // Live: a row is editable when the viewer's config for that row's practice lists editable columns (re-checked on the server).
+  const canEditRow = (r: PRow) => (live ? Array.isArray(r._edit) && r._edit.length > 0 : !caps.readOnly && !r._cross);
+  const canEditCell = (r: PRow, colId: string) => canEditRow(r) && (!live || (r._edit as string[]).includes(colId));
+  const editableIds = cols.filter(c => c.type !== 'file' && (c.editable || (!live && EXTRA_EDITABLE[slug]?.includes(c.id)))).map(c => c.id);
+  const colorOf = (c: PreviewColumn, v: string) => (c as PreviewColumn & { labels?: Record<string, string> }).labels?.[v];
+  const optionsFor = (c: PreviewColumn) => (c.type === 'status' ? (live ? live.statusOptions[c.id] || [] : statusOptions(slug)) : live ? undefined : DROPDOWNS[c.id]);
 
+  const saveValues = React.useCallback(async (id: string, values: Record<string, any>) => {
+    const before = rows.find(r => r.id === id);
+    setRows(rs => rs.map(r => (r.id === id ? { ...r, ...values } : r)));
+    if (!live) { toast.success('Saved (preview)'); return; }
+    const out = await run(`/boards/${encodeURIComponent(slug)}/items/${encodeURIComponent(id)}`, 'PATCH', { values }, 'Saved');
+    if (!out && before) setRows(rs => rs.map(r => (r.id === id ? before : r)));
+  }, [rows, live, run, slug]);
+  const saveRef = React.useRef(saveValues);
+  saveRef.current = saveValues;
   const setCell = React.useCallback((id: string, key: string, value: any) => {
-    setRows(rs => rs.map(r => (r.id === id ? { ...r, [key]: value } : r)));
-    toast.success('Saved (preview)');
-  }, []);
+    saveRef.current(id, { [key]: live && value && /^\d{4}-\d{2}-\d{2}T/.test(String(value)) && cols.find(c => c.id === key)?.type === 'date' ? String(value).slice(0, 10) : value });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
 
+  // Saved filters: the query builder hands back the whole list; live mode turns the difference into API calls.
+  const changeSaved = async (next: SavedFilter[]) => {
+    if (!live) { setSaved(next); return; }
+    const prev = saved;
+    setSaved(next);
+    try {
+      for (const f of prev.filter(p => !next.some(n => n.id === p.id))) {
+        await liveFetch(`/saved-filters/${encodeURIComponent(f.id)}`, 'DELETE');
+        toast('Saved filter deleted');
+      }
+      for (const f of next.filter(n => !prev.some(p => p.id === n.id))) {
+        const r = await liveFetch<{ filter: SavedFilter }>('/saved-filters', 'POST', { boardSlug: slug, name: f.name, join: f.join, rules: f.rules, isDefault: !!f.isDefault });
+        setSaved(list => list.map(x => (x.id === f.id ? r.filter : x)));
+        toast.success('Filter saved');
+      }
+      const turnedOn = next.find(n => n.isDefault && prev.some(p => p.id === n.id && !p.isDefault));
+      const turnedOff = next.find(n => !n.isDefault && prev.some(p => p.id === n.id && p.isDefault));
+      if (turnedOn) await liveFetch(`/saved-filters/${encodeURIComponent(turnedOn.id)}`, 'PATCH', { isDefault: true });
+      else if (turnedOff) await liveFetch(`/saved-filters/${encodeURIComponent(turnedOff.id)}`, 'PATCH', { isDefault: false });
+    } catch (e) {
+      setSaved(prev);
+      toast.error(e instanceof Error ? e.message : 'Could not save the filter.');
+    }
+  };
+
+  const searchable = live ? live.searchable : SEARCHABLE[slug] || [];
   const qbColumns: QBColumn[] = cols
-    .filter(c => c.type !== 'file' && (caps.allColumnsSearchable || SEARCHABLE[slug]?.includes(c.id)))
+    .filter(c => c.type !== 'file' && (caps.allColumnsSearchable || searchable.includes(c.id)))
     .map(c => ({
       id: c.id,
       title: c.title,
       kind: c.type === 'date' ? 'date' : c.type === 'numbers' ? 'number' : 'text',
-      options: c.type === 'status' ? statusOptions(slug) : DROPDOWNS[c.id],
+      options: optionsFor(c),
     }));
 
   const inPractice = rows.filter(r => practice === 'all' || r._practice === practice);
   const filtered = inPractice.filter(r => rowMatches(id => r[id], qb as AdvancedFilterState));
+  const downloadFiles = async (rs: PRow[]) => {
+    if (!live) { toast.success(`Downloading ${filesIn(rs)} files as a ZIP (preview)`); return; }
+    const all = rs.flatMap(r => fileCols.flatMap(c => ((r[c.id] as PFile[]) || []).filter(f => !f.gated && f.fileId)));
+    toast(`Downloading ${all.length} file${all.length === 1 ? '' : 's'}`);
+    for (const f of all) { await downloadLiveFile(f.fileId!); await new Promise(r => setTimeout(r, 400)); }
+  };
   const filesIn = (rs: PRow[]) => rs.reduce((s, r) => s + fileCols.reduce((a, c) => a + ((r[c.id] as PFile[]) || []).filter(f => !f.gated).length, 0), 0);
 
   const columns = React.useMemo<ColumnDef<PRow, any>[]>(() => {
@@ -124,36 +179,41 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
         );
       } else if (c.type === 'status') {
         base.cell = ({ row, getValue }) =>
-          editable && canEditRow(row.original) ? (
-            <StatusEditor value={getValue()} options={statusOptions(slug)} onChange={v => setCell(row.original.id, c.id, v)} />
-          ) : <StatusPill value={getValue()} />;
+          editable && canEditCell(row.original, c.id) ? (
+            <StatusEditor value={getValue() ?? ''} options={optionsFor(c) || []} colors={(c as PreviewColumn & { labels?: Record<string, string> }).labels} onChange={v => setCell(row.original.id, c.id, v)} />
+          ) : getValue() ? <LabelPill value={getValue()} color={colorOf(c, getValue())} /> : <span className="text-muted-foreground">—</span>;
       } else if (c.type === 'date') {
         base.sortingFn = 'datetime';
         base.cell = ({ row, getValue }) =>
-          editable && canEditRow(row.original)
+          editable && canEditCell(row.original, c.id)
             ? <InlineEdit kind="date" value={getValue()} display={getValue() ? fmtDate(getValue()) : '—'} onSave={v => setCell(row.original.id, c.id, v)} />
             : <span className="tabular text-slate-700">{getValue() ? fmtDate(getValue()) : '—'}</span>;
       } else if (c.type === 'numbers') {
         base.header = () => <span className="block text-right">{c.title}</span>;
-        base.cell = ({ getValue }) => <span className="block text-right tabular">{isMoney(c) ? fmtMoney(getValue()) : getValue()}</span>;
+        base.cell = ({ getValue }) => <span className="block text-right tabular">{getValue() == null ? '—' : isMoney(c) ? fmtMoney(getValue()) : getValue()}</span>;
       } else if (c.type === 'file') {
         base.enableSorting = false;
         base.cell = ({ row, getValue }) => (
-          <FileCell files={(getValue() as PFile[]) || []} canManage={canEditRow(row.original)} onChange={f => setRows(rs => rs.map(r => (r.id === row.original.id ? { ...r, [c.id]: f } : r)))} />
+          <FileCell
+            files={(getValue() as PFile[]) || []}
+            canManage={live ? Array.isArray(row.original._files) && (row.original._files as string[]).includes(c.id) : canEditRow(row.original)}
+            live={live ? { itemId: row.original.id, columnId: c.id } : undefined}
+            onChange={f => setRows(rs => rs.map(r => (r.id === row.original.id ? { ...r, [c.id]: f } : r)))}
+          />
         );
       } else if (c.type === 'checkbox') {
         base.cell = ({ row, getValue }) => (
-          <Checkbox checked={!!getValue()} disabled={!editable || !canEditRow(row.original)} onClick={e => e.stopPropagation()} onCheckedChange={v => setCell(row.original.id, c.id, !!v)} aria-label={c.title} />
+          <Checkbox checked={!!getValue()} disabled={!editable || !canEditCell(row.original, c.id)} onClick={e => e.stopPropagation()} onCheckedChange={v => setCell(row.original.id, c.id, !!v)} aria-label={c.title} />
         );
       } else if (editable) {
         base.cell = ({ row, getValue }) =>
-          canEditRow(row.original)
-            ? <InlineEdit kind={DROPDOWNS[c.id] ? 'select' : 'text'} options={DROPDOWNS[c.id]} value={getValue() ?? ''} display={getValue() || '—'} onSave={v => setCell(row.original.id, c.id, v)} />
+          canEditCell(row.original, c.id)
+            ? <InlineEdit kind={optionsFor(c) ? 'select' : 'text'} options={optionsFor(c)} value={getValue() ?? ''} display={getValue() || '—'} onSave={v => setCell(row.original.id, c.id, v)} />
             : <span>{getValue() || '—'}</span>;
       }
       return base;
     });
-    if (!caps.readOnly && editableIds.length) {
+    if ((live || !caps.readOnly) && editableIds.length) {
       defs.push({
         id: 'actions',
         header: () => <span className="sr-only">Actions</span>,
@@ -161,14 +221,14 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
         enableHiding: false,
         meta: { filterable: false },
         cell: ({ row }) =>
-          row.original._cross ? <span className="text-xs text-muted-foreground" title="Rows from another practice are read-only">—</span> : (
+          !canEditRow(row.original) ? <span className="text-xs text-muted-foreground" title={live ? 'Your access for this practice does not allow edits' : 'Rows from another practice are read-only'}>—</span> : (
             <Button variant="ghost" size="sm" className="h-7" onClick={e => { e.stopPropagation(); setEditRow(row.original); }}><Pencil className="h-3.5 w-3.5" /> Edit</Button>
           ),
       });
     }
     return defs;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, caps, setCell]);
+  }, [slug, caps, setCell, live]);
 
   const facets = caps.columnSortFilter
     ? cols.filter(c => ['status', 'dropdown', 'people', 'text'].includes(c.type)).map(c => ({ columnId: c.id, title: c.title }))
@@ -192,7 +252,7 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
       enableRowSelection={fileCols.length > 0}
       initialPageSize={25}
       bulkActions={sel => (
-        <Button size="sm" variant="outline" disabled={filesIn(sel) === 0} onClick={() => toast.success(`Downloading ${filesIn(sel)} files as a ZIP (preview)`)}>
+        <Button size="sm" variant="outline" disabled={filesIn(sel) === 0} onClick={() => downloadFiles(sel)}>
           <Archive className="h-3.5 w-3.5" /> Download files ({filesIn(sel)})
         </Button>
       )}
@@ -204,6 +264,8 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
   );
 
   const sumCols = cols.filter(c => c.sum);
+  // Live funding batch: the amount is the board's first numbers column.
+  const batchAmount = (r: PRow | null) => { const c = cols.find(x => x.type === 'numbers'); const n = r && c ? Number(r[c.id]) : NaN; return Number.isFinite(n) ? n : null; };
 
   return (
     <div className="space-y-3">
@@ -220,7 +282,7 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
             </Button>
           )}
           {fileCols.length > 0 && (
-            <Button variant="outline" size="sm" disabled={filesIn(filtered) === 0} onClick={() => toast.success(`Downloading ${filesIn(filtered)} files as a ZIP (preview)`)}>
+            <Button variant="outline" size="sm" disabled={filesIn(filtered) === 0} onClick={() => downloadFiles(filtered)}>
               <Archive className="h-3.5 w-3.5" /> Download all files ({filesIn(filtered)})
             </Button>
           )}
@@ -236,7 +298,8 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
             onApply={s => { setQb(s); setQbOpen(false); }}
             onClose={() => setQbOpen(false)}
             saved={saved}
-            onSavedChange={setSaved}
+            onSavedChange={changeSaved}
+            live={!!live}
           />
         )}
       </AnimatePresence>
@@ -284,14 +347,19 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
 
       <EditItemDialog
         row={editRow}
-        columns={cols.filter(c => editableIds.includes(c.id) && (caps.editTypes === 'full' || !['numbers', 'email', 'phone'].includes(c.type)))}
+        columns={cols.filter(c => editableIds.includes(c.id) && (!live || !editRow || canEditCell(editRow, c.id)) && (live || caps.editTypes === 'full' || !['numbers', 'email', 'phone'].includes(c.type)))}
         slug={slug}
-        reduced={caps.editTypes === 'reduced'}
+        reduced={!live && caps.editTypes === 'reduced'}
+        optionsFor={optionsFor}
+        live={!!live}
         onClose={() => setEditRow(null)}
         onSave={patch => {
-          setRows(rs => rs.map(r => (r.id === editRow?.id ? { ...r, ...patch } : r)));
+          const id = editRow?.id;
           setEditRow(null);
-          toast.success('Saved (preview)');
+          if (!id) return;
+          const changed = Object.fromEntries(Object.entries(patch).filter(([k, v]) => v !== editRow?.[k]).map(([k, v]) => [k, live && typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) ? v.slice(0, 10) : v]));
+          if (!Object.keys(changed).length) return;
+          saveValues(id, changed);
         }}
       />
 
@@ -299,7 +367,11 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
         <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
           <SheetHeader>
             <SheetTitle>{batch?.name}</SheetTitle>
-            <SheetDescription>{batch?.funder} · {batch?.appts} appointments · {batch ? fmtMoney(batch.amount) : ''}</SheetDescription>
+            <SheetDescription>
+              {live
+                ? `${batch?.appts ?? 0} appointments${batchAmount(batch) != null ? ` · ${fmtMoney(batchAmount(batch)!)}` : ''}`
+                : <>{batch?.funder} · {batch?.appts} appointments · {batch ? fmtMoney(batch.amount) : ''}</>}
+            </SheetDescription>
           </SheetHeader>
           <ul className="mt-5 divide-y rounded-xl border">
             {batch?.subitems?.map(s => {
@@ -324,19 +396,19 @@ export function BoardTab({ role, caps, slug, initialRows, practice, patientName 
   );
 }
 
-function StatusEditor({ value, options, onChange }: { value: string; options: string[]; onChange: (v: string) => void }) {
+function StatusEditor({ value, options, colors, onChange }: { value: string; options: string[]; colors?: Record<string, string>; onChange: (v: string) => void }) {
   const [open, setOpen] = React.useState(false);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button onClick={e => e.stopPropagation()} className="rounded-md outline-none ring-offset-2 focus-visible:ring-2 focus-visible:ring-ring" title="Change status">
-          <StatusPill value={value} />
+          <LabelPill value={value} color={colors?.[value]} />
         </button>
       </PopoverTrigger>
       <PopoverContent className="w-52 p-1" onClick={e => e.stopPropagation()}>
         {options.map(o => (
           <button key={o} onClick={() => { if (o !== value) onChange(o); setOpen(false); }} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-accent">
-            <StatusPill value={o} />
+            <LabelPill value={o} color={colors?.[o]} />
             {o === value && <Check className="ml-auto h-4 w-4 text-secondary-600" />}
           </button>
         ))}
@@ -389,8 +461,8 @@ export function InlineEdit({ kind, value, display, options, onSave }: { kind: 't
   );
 }
 
-function EditItemDialog({ row, columns, slug, reduced, onClose, onSave }: {
-  row: PRow | null; columns: PreviewColumn[]; slug: string; reduced: boolean; onClose: () => void; onSave: (patch: Record<string, any>) => void;
+function EditItemDialog({ row, columns, slug, reduced, optionsFor, live, onClose, onSave }: {
+  row: PRow | null; columns: PreviewColumn[]; slug: string; reduced: boolean; optionsFor: (c: PreviewColumn) => string[] | undefined; live: boolean; onClose: () => void; onSave: (patch: Record<string, any>) => void;
 }) {
   const [vals, setVals] = React.useState<Record<string, any>>({});
   React.useEffect(() => { if (row) setVals(Object.fromEntries(columns.map(c => [c.id, row[c.id]]))); }, [row]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -400,7 +472,7 @@ function EditItemDialog({ row, columns, slug, reduced, onClose, onSave }: {
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Edit item</DialogTitle>
-          <DialogDescription>{row?.name}. Changes are written to Monday.com.</DialogDescription>
+          <DialogDescription>{row?.name}. {live ? 'Changes are saved to the synced copy and pushed to Monday.com once it is connected.' : 'Changes are written to Monday.com.'}</DialogDescription>
         </DialogHeader>
         {columns.length === 0 ? (
           <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">No editable fields configured for this board.</p>
@@ -412,7 +484,7 @@ function EditItemDialog({ row, columns, slug, reduced, onClose, onSave }: {
                 {c.type === 'status' ? (
                   <Select value={vals[c.id] ?? ''} onValueChange={v => set(c.id, v)}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>{statusOptions(slug).map(o => <SelectItem key={o} value={o}>{o}</SelectItem>)}</SelectContent>
+                    <SelectContent>{(optionsFor(c) || statusOptions(slug)).map(o => <SelectItem key={o} value={o}>{o}</SelectItem>)}</SelectContent>
                   </Select>
                 ) : c.type === 'checkbox' ? (
                   <Select value={vals[c.id] ? 'yes' : 'no'} onValueChange={v => set(c.id, v === 'yes')}>
@@ -421,13 +493,13 @@ function EditItemDialog({ row, columns, slug, reduced, onClose, onSave }: {
                   </Select>
                 ) : c.type === 'date' ? (
                   <Input type="date" value={vals[c.id] ? String(vals[c.id]).slice(0, 10) : ''} onChange={e => set(c.id, e.target.value ? new Date(e.target.value + 'T12:00:00').toISOString() : '')} />
-                ) : DROPDOWNS[c.id] ? (
+                ) : optionsFor(c) ? (
                   <Select value={vals[c.id] ?? ''} onValueChange={v => set(c.id, v)}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>{DROPDOWNS[c.id].map(o => <SelectItem key={o} value={o}>{o}</SelectItem>)}</SelectContent>
+                    <SelectContent>{optionsFor(c)!.map(o => <SelectItem key={o} value={o}>{o}</SelectItem>)}</SelectContent>
                   </Select>
                 ) : c.type === 'numbers' ? (
-                  <Input type="number" value={vals[c.id] ?? ''} onChange={e => set(c.id, Number(e.target.value))} />
+                  <Input type="number" value={vals[c.id] ?? ''} onChange={e => set(c.id, e.target.value === '' ? null : Number(e.target.value))} />
                 ) : !reduced && String(vals[c.id] ?? '').length > 50 ? (
                   <Textarea value={vals[c.id] ?? ''} onChange={e => set(c.id, e.target.value)} />
                 ) : (

@@ -18,8 +18,10 @@ import { P } from '../../_mock/nav';
 import { BUILDER_BOARDS, TEMPLATE_COMPANIES, TEMPLATE_HISTORY, toFormData } from '../../_mock/setup';
 import { ConfirmDelete, Notice, downloadFile } from './common';
 import { readTemplate, writeTemplate } from '../../_mock/dashboard-store';
+import { useLiveAction } from '../live-api';
+import type { LiveTemplate } from '@/lib/v2/repo/templates';
 
-type Company = (typeof TEMPLATE_COMPANIES)[number];
+type Company = { id: string; name: string; mode: string; users: number; practices: string; since: string };
 
 const FILTER_TEXT: Record<string, string> = {
   none: 'Every row',
@@ -29,16 +31,19 @@ const FILTER_TEXT: Record<string, string> = {
   match_conditions: 'Rows matching several conditions',
 };
 
-export function LawFirmTemplatePage() {
-  const boards = BUILDER_BOARDS;
+export function LawFirmTemplatePage({ live }: { live?: LiveTemplate }) {
+  const boards = live?.boards ?? BUILDER_BOARDS;
   const router = useRouter();
-  const [data, setData] = React.useState<any>(() => toFormData(null, boards, true));
-  const [companies, setCompanies] = React.useState<Company[]>(TEMPLATE_COMPANIES);
+  const run = useLiveAction();
+  const [data, setData] = React.useState<any>(() => live?.data ?? toFormData(null, boards, true));
+  const [companies, setCompanies] = React.useState<Company[]>(live?.companies ?? TEMPLATE_COMPANIES);
   const [detach, setDetach] = React.useState<Company | null>(null);
-  const [history, setHistory] = React.useState(TEMPLATE_HISTORY);
+  const [history, setHistory] = React.useState(live?.history ?? TEMPLATE_HISTORY);
+  React.useEffect(() => { if (live) { setData(live.data); setCompanies(live.companies); setHistory(live.history); } }, [live]);
   // Template edits happen on the full-page builder; both pages share this tab's copy.
   const [ready, setReady] = React.useState(false);
   React.useEffect(() => {
+    if (live) return;
     const t = readTemplate(() => ({ data: toFormData(null, boards, true), history: TEMPLATE_HISTORY }));
     setData(t.data);
     setHistory(t.history);
@@ -46,8 +51,13 @@ export function LawFirmTemplatePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   React.useEffect(() => {
-    if (ready) writeTemplate({ data, history });
-  }, [ready, data, history]);
+    if (ready && !live) writeTemplate({ data, history });
+  }, [ready, data, history, live]);
+  const setMode = async (c: Company, mode: 'link' | 'detach') => {
+    const ok = await run(`/templates/lawFirm/companies/${encodeURIComponent(c.id)}`, 'PATCH', { mode },
+      mode === 'link' ? `${c.name} is linked to the template again` : `${c.name} now has its own copy`);
+    return !!ok;
+  };
   const openBuilder = () => router.push(P('admin', '/law-firm-template/edit'));
   const fileRef = React.useRef<HTMLInputElement>(null);
 
@@ -86,7 +96,7 @@ export function LawFirmTemplatePage() {
                 {c.mode === 'Linked to template' ? (
                   <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => setDetach(c)}><Unlink className="mr-2 h-4 w-4" /> Detach (own copy)</DropdownMenuItem>
                 ) : (
-                  <DropdownMenuItem onClick={() => { setCompanies(cs => cs.map(x => (x.id === c.id ? { ...x, mode: 'Linked to template' } : x))); toast.success(`${c.name} is linked to the template again`); }}><Link2 className="mr-2 h-4 w-4" /> Link to template</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => { if (live) { setMode(c, 'link'); return; } setCompanies(cs => cs.map(x => (x.id === c.id ? { ...x, mode: 'Linked to template' } : x))); toast.success(`${c.name} is linked to the template again`); }}><Link2 className="mr-2 h-4 w-4" /> Link to template</DropdownMenuItem>
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -109,6 +119,10 @@ export function LawFirmTemplatePage() {
               if (!f) return;
               try {
                 const j = JSON.parse(await f.text());
+                if (live) {
+                  await run('/templates/lawFirm', 'PUT', { form: { ...data, ...(j.config || j) }, change: `Imported ${f.name.slice(0, 120)}` }, 'Template imported and saved');
+                  return;
+                }
                 setData({ ...data, ...(j.config || j) });
                 toast.success('Template loaded from file. Review it, then save.');
               } catch {
@@ -215,7 +229,7 @@ export function LawFirmTemplatePage() {
           <div className="rounded-xl border bg-card p-4 shadow-surface">
             <div className="mb-3 flex items-center justify-between">
               <p className="text-[15px] font-semibold">Law firms using it</p>
-              <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Refresh" onClick={() => toast.success('Up to date')}><RefreshCw className="h-3.5 w-3.5" /></Button>
+              <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Refresh" onClick={() => { if (live) router.refresh(); toast.success('Up to date'); }}><RefreshCw className="h-3.5 w-3.5" /></Button>
             </div>
             <DataTable
               data={companies}
@@ -248,7 +262,12 @@ export function LawFirmTemplatePage() {
         title={`Detach ${detach?.name}?`}
         description="The firm gets its own copy of the template as it is now. Later template changes will not reach it until you link it again."
         confirmLabel="Detach"
-        onConfirm={() => { setCompanies(cs => cs.map(x => (x.id === detach!.id ? { ...x, mode: 'Own copy (detached)' } : x))); toast.success(`${detach!.name} now has its own copy`); setDetach(null); }}
+        onConfirm={() => {
+          const c = detach!;
+          setDetach(null);
+          if (live) { setMode(c, 'detach'); return; }
+          setCompanies(cs => cs.map(x => (x.id === c.id ? { ...x, mode: 'Own copy (detached)' } : x))); toast.success(`${c.name} now has its own copy`);
+        }}
       />
     </div>
   );

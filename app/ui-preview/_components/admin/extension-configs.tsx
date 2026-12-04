@@ -23,6 +23,8 @@ import { PageHeader, StatCard, EmptyState } from '@/components/layout/page-kit';
 import { CLIENTS, EXT_CONFIGS, type ExtConfig, type ExtVersion } from '../../_mock/admin';
 import { USERS, fmtDate, fmtDateTime, seeded } from '../../_mock/data';
 import { Field, useConfirm } from './shared';
+import { liveFetch, useLiveAction } from '../live-api';
+import type { ExtensionsData } from '@/lib/v2/repo/extensions';
 
 import { Loader } from '@/components/ui/loader';
 const ME = 'Morgan Hale';
@@ -88,17 +90,20 @@ function downloadJson(name: string, data: unknown) {
   }
 }
 
-export function ExtensionConfigs() {
-  const [clientId, setClientId] = React.useState('c1');
-  const [configs, setConfigs] = React.useState<ExtConfig[]>(EXT_CONFIGS);
+export function ExtensionConfigs({ live }: { live?: ExtensionsData } = {}) {
+  const run = useLiveAction();
+  const [clientId, setClientId] = React.useState(() => (live ? live.configs[0]?.clientId ?? live.clients[0]?.id ?? '' : 'c1'));
+  const [configs, setConfigs] = React.useState<ExtConfig[]>(live?.configs ?? EXT_CONFIGS);
+  React.useEffect(() => { if (live) setConfigs(live.configs); }, [live]);
+  const clientList = live ? live.clients : CLIENTS;
   const [upload, setUpload] = React.useState<{ forId?: string } | null>(null);
   const [historyId, setHistoryId] = React.useState<string | null>(null);
   const [assignId, setAssignId] = React.useState<string | null>(null);
   const [confirm, confirmNode] = useConfirm();
 
-  const client = CLIENTS.find(c => c.id === clientId);
+  const client = clientList.find(c => c.id === clientId);
   const rows = configs.filter(c => c.clientId === clientId);
-  const users = React.useMemo(() => practiceUsers(clientId), [clientId]);
+  const users = React.useMemo(() => (live ? ((live.users[clientId] ?? []) as unknown as ReturnType<typeof practiceUsers>) : practiceUsers(clientId)), [clientId, live]);
   const patch = (id: string, p: Partial<ExtConfig>) => setConfigs(cs => cs.map(c => (c.id === id ? { ...c, ...p } : c)));
   const assignedUsers = new Set(rows.flatMap(r => r.assigned));
 
@@ -107,7 +112,8 @@ export function ExtensionConfigs() {
       title: `Make "${cfg.name}" the practice default?`,
       description: 'Extension users at this practice who have no config assigned will get this one the next time the extension syncs (within a minute).',
       confirmLabel: 'Set default',
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live) { await run(`/extensions/${encodeURIComponent(cfg.id)}`, 'PATCH', { active: true }, `${cfg.name} is now the practice default`); return; }
         setConfigs(cs => cs.map(c => (c.clientId === cfg.clientId ? { ...c, isDefault: c.id === cfg.id } : c)));
         toast.success(`${cfg.name} is now the practice default (preview)`);
       },
@@ -120,7 +126,8 @@ export function ExtensionConfigs() {
         ? 'Users who only had it through the company assignment fall back to the practice default.'
         : `Every extension user of ${client?.name} gets this config. Linked law firms are not affected.`,
       confirmLabel: cfg.wholeCompany ? 'Remove from company' : 'Assign to company',
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live) { await run(`/extensions/${encodeURIComponent(cfg.id)}`, 'PATCH', { assignedToCompany: !cfg.wholeCompany }, cfg.wholeCompany ? 'Removed from company' : 'Assigned to company'); return; }
         patch(cfg.id, { wholeCompany: !cfg.wholeCompany });
         toast.success(cfg.wholeCompany ? 'Removed from company (preview)' : 'Assigned to company (preview)');
       },
@@ -138,7 +145,8 @@ export function ExtensionConfigs() {
       confirmLabel: 'Delete',
       destructive: true,
       confirmDisabled: cfg.assigned.length > 0,
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live) { await run(`/extensions/${encodeURIComponent(cfg.id)}`, 'DELETE', undefined, 'Config deleted'); return; }
         setConfigs(cs => cs.filter(c => c.id !== cfg.id));
         toast.success('Config deleted (preview)');
       },
@@ -244,7 +252,7 @@ export function ExtensionConfigs() {
           <Select value={clientId} onValueChange={setClientId}>
             <SelectTrigger><SelectValue placeholder="Select a client" /></SelectTrigger>
             <SelectContent>
-              {CLIENTS.map(c => (
+              {clientList.map(c => (
                 <SelectItem key={c.id} value={c.id}>
                   {c.name} <span className="ml-1 text-xs text-muted-foreground tabular">({configs.filter(x => x.clientId === c.id).length})</span>
                 </SelectItem>
@@ -283,7 +291,15 @@ export function ExtensionConfigs() {
         onOpenChange={o => !o && setUpload(null)}
         clientName={client?.name || ''}
         forConfig={uploadFor}
-        onDone={(meta, sizeKb) => {
+        onDone={async (meta, sizeKb, raw) => {
+          if (live) {
+            const r = uploadFor
+              ? await run<{ version: number }>(`/extensions/${encodeURIComponent(uploadFor.id)}/versions`, 'POST', { json: raw, notes: meta.notes, minExt: meta.minExt }, x => `Published v${x.version} of ${uploadFor.name}`)
+              : await run<{ isDefault: boolean }>('/extensions', 'POST', { clientId, json: raw, name: meta.name, description: meta.description, notes: meta.notes, minExt: meta.minExt },
+                  x => (x.isDefault ? `${meta.name} uploaded and set as the practice default` : `${meta.name} uploaded`));
+            if (r) setUpload(null);
+            return;
+          }
           if (uploadFor) {
             const v: ExtVersion = { version: uploadFor.versions[0].version + 1, published: new Date().toISOString(), by: ME, notes: meta.notes, sizeKb, minExt: meta.minExt || undefined };
             patch(uploadFor.id, { versions: [v, ...uploadFor.versions] });
@@ -304,8 +320,18 @@ export function ExtensionConfigs() {
       <HistoryDialog
         cfg={historyCfg}
         onClose={() => setHistoryId(null)}
-        onRestore={v => {
+        onDownload={live ? async (cfg, v) => {
+          try {
+            const r = await liveFetch<{ json: unknown }>(`/extensions/${encodeURIComponent(cfg.id)}/versions/${v.version}`);
+            downloadJson(`${cfg.name.replace(/\W+/g, '-').toLowerCase()}-v${v.version}.json`, r.json);
+            toast.success(`Downloaded v${v.version}`);
+          } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'Download failed.');
+          }
+        } : undefined}
+        onRestore={async v => {
           if (!historyCfg) return;
+          if (live) { await run<{ version: number }>(`/extensions/${encodeURIComponent(historyCfg.id)}/restore`, 'POST', { version: v.version }, r => `v${v.version} republished as v${r.version}`); return; }
           const nv: ExtVersion = { ...v, version: historyCfg.versions[0].version + 1, published: new Date().toISOString(), by: ME, notes: `Restored from v${v.version}` };
           patch(historyCfg.id, { versions: [nv, ...historyCfg.versions] });
           toast.success(`v${v.version} republished as v${nv.version} (preview)`);
@@ -316,8 +342,13 @@ export function ExtensionConfigs() {
         cfg={assignCfg}
         users={users}
         onClose={() => setAssignId(null)}
-        onSave={ids => {
+        onSave={async ids => {
           if (!assignCfg) return;
+          if (live) {
+            const r = await run(`/extensions/${encodeURIComponent(assignCfg.id)}`, 'PATCH', { assigned: ids }, 'Saved');
+            if (r) setAssignId(null);
+            return;
+          }
           patch(assignCfg.id, { assigned: ids });
           setAssignId(null);
           toast.success('Saved (preview)');
@@ -337,7 +368,7 @@ function UploadDialog({
   onOpenChange: (o: boolean) => void;
   clientName: string;
   forConfig?: ExtConfig;
-  onDone: (meta: { name: string; description: string; notes: string; minExt: string }, sizeKb: number) => void;
+  onDone: (meta: { name: string; description: string; notes: string; minExt: string }, sizeKb: number, raw: string) => void | Promise<void>;
 }) {
   const [file, setFile] = React.useState<{ name: string; raw: string; json: any } | null>(null);
   const [error, setError] = React.useState('');
@@ -348,6 +379,7 @@ function UploadDialog({
   const [minExt, setMinExt] = React.useState('');
   const [previewing, setPreviewing] = React.useState(false);
   const [preview, setPreview] = React.useState<Sanitized | null>(null);
+  const [submitting, setSubmitting] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement>(null);
 
   React.useEffect(() => {
@@ -469,8 +501,8 @@ function UploadDialog({
 
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button disabled={!canSubmit} onClick={() => onDone({ name: name.trim(), description: description.trim(), notes: notes.trim(), minExt: minExt.trim() }, preview?.sizeKb || 0)}>
-            <Upload className="h-4 w-4" /> {forConfig ? 'Publish version' : 'Upload'}
+          <Button disabled={!canSubmit || submitting} onClick={async () => { setSubmitting(true); try { await onDone({ name: name.trim(), description: description.trim(), notes: notes.trim(), minExt: minExt.trim() }, preview?.sizeKb || 0, file?.raw || ''); } finally { setSubmitting(false); } }}>
+            {submitting ? <Loader className="h-4 w-4" /> : <Upload className="h-4 w-4" />} {forConfig ? 'Publish version' : 'Upload'}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -480,7 +512,7 @@ function UploadDialog({
 
 /* ---------- History ---------- */
 
-function HistoryDialog({ cfg, onClose, onRestore }: { cfg: ExtConfig | null; onClose: () => void; onRestore: (v: ExtVersion) => void }) {
+function HistoryDialog({ cfg, onClose, onRestore, onDownload }: { cfg: ExtConfig | null; onClose: () => void; onRestore: (v: ExtVersion) => void; onDownload?: (cfg: ExtConfig, v: ExtVersion) => void }) {
   const [confirm, confirmNode] = useConfirm();
   return (
     <Dialog open={!!cfg} onOpenChange={o => !o && onClose()}>
@@ -509,7 +541,7 @@ function HistoryDialog({ cfg, onClose, onRestore }: { cfg: ExtConfig | null; onC
                   <td className="px-3 py-2.5 text-slate-700">{v.notes || <span className="text-muted-foreground">No notes</span>}<p className="text-xs text-muted-foreground tabular">{v.sizeKb} KB{v.minExt ? ` · needs ext ${v.minExt}+` : ''}</p></td>
                   <td className="px-3 py-2.5">
                     <div className="flex justify-end gap-1">
-                      <Button variant="ghost" size="sm" onClick={() => { downloadJson(`${cfg.name.replace(/\W+/g, '-').toLowerCase()}-v${v.version}.json`, { configName: cfg.name, version: v.version, ...sampleConfig(cfg.name), mondayApiKey: undefined, oauthToken: undefined, patientCache: undefined }); toast.success(`Downloaded v${v.version}`); }}>
+                      <Button variant="ghost" size="sm" onClick={() => { if (onDownload) { onDownload(cfg, v); return; } downloadJson(`${cfg.name.replace(/\W+/g, '-').toLowerCase()}-v${v.version}.json`, { configName: cfg.name, version: v.version, ...sampleConfig(cfg.name), mondayApiKey: undefined, oauthToken: undefined, patientCache: undefined }); toast.success(`Downloaded v${v.version}`); }}>
                         <Download className="h-3.5 w-3.5" /> JSON
                       </Button>
                       {i > 0 && (

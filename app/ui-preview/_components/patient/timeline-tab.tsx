@@ -20,6 +20,15 @@ import { SERIES } from '../charts';
 import { fmtDate, fmtDateTime, fmtMoney, initials } from '../../_mock/data';
 import { CATEGORY_META, PRIMARY_PRACTICE, type EventCategory, type TimelineEvent } from '../../_mock/patient';
 import { MentionComposer, MentionText } from './mention';
+import { RichText, plainToRichText } from '@/components/ui/rich-text';
+import { liveFetch } from '../live-api';
+import { openLiveFile } from './file-cell';
+
+/** Live mode: events carry their item id, the file ids behind file names, and whether updates can be posted. */
+type LiveEvent = TimelineEvent & { itemId?: string; fileIds?: Record<string, string>; canPost?: boolean };
+type Person = { id: string; name: string; role: string };
+const PrimaryCtx = React.createContext<string>(PRIMARY_PRACTICE.name);
+const isHtml = (s: string) => /<\/?[a-z][^>]*>/i.test(s);
 
 const ICON: Record<EventCategory, React.ComponentType<{ className?: string }>> = {
   milestone: ClipboardList, appointment: CalendarIcon, imaging: Scan, physical_therapy: HeartPulse, billing: DollarSign, document: FileText, note: MessageSquare,
@@ -39,8 +48,12 @@ function useIsDesktop() {
   return d;
 }
 
-export function TimelineTab({ events: initial, doi, me, multiSource }: { events: TimelineEvent[]; doi: string; me: string; multiSource: boolean }) {
-  const [events, setEvents] = React.useState(initial);
+export function TimelineTab({ events: initial, doi, me, multiSource, live }: {
+  events: TimelineEvent[]; doi: string; me: string; multiSource: boolean;
+  /** Live mode: real people to @mention and the practice shown as the primary source. Posts go to item_updates. */
+  live?: { people: Person[]; primary: string };
+}) {
+  const [events, setEvents] = React.useState<LiveEvent[]>(initial);
   React.useEffect(() => setEvents(initial), [initial]);
   const [applySaved, setApplySaved] = React.useState(true);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
@@ -71,7 +84,26 @@ export function TimelineTab({ events: initial, doi, me, multiSource }: { events:
   const firstVisit = visits.filter(e => e.status === 'Completed')[0];
   const doiT = new Date(doi).getTime();
 
-  const addUpdate = (eventId: string, body: string, parent?: string) => {
+  const addUpdate = async (eventId: string, body: string, parent?: string) => {
+    if (live) {
+      const ev = events.find(e => e.id === eventId);
+      if (!ev?.itemId) return;
+      const html = plainToRichText(body, live.people.map(p => p.name));
+      try {
+        const r = await liveFetch<{ update?: { id: string; author: string; at: string; body: string }; reply?: { id: string; author: string; at: string; body: string } }>(
+          '/updates', 'POST', parent ? { parentId: parent, body: html } : { itemId: ev.itemId, body: html });
+        setEvents(es => es.map(e => {
+          if (e.id !== eventId) return e;
+          if (parent && r.reply) return { ...e, updates: e.updates.map(u => (u.id === parent ? { ...u, replies: [...u.replies, r.reply!] } : u)) };
+          if (r.update) return { ...e, updates: [{ ...r.update, replies: [] }, ...e.updates] };
+          return e;
+        }));
+        toast.success(parent ? 'Reply posted' : 'Update posted');
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Could not post the update.');
+      }
+      return;
+    }
     setEvents(es => es.map(e => {
       if (e.id !== eventId) return e;
       if (parent) return { ...e, updates: e.updates.map(u => (u.id === parent ? { ...u, replies: [...u.replies, { id: `r${Date.now()}`, author: me, at: new Date().toISOString(), body }] } : u)) };
@@ -80,9 +112,10 @@ export function TimelineTab({ events: initial, doi, me, multiSource }: { events:
     toast.success(parent ? 'Reply posted (preview)' : 'Update posted (preview)');
   };
 
-  const detail = selected && <EventDetail event={selected} me={me} multiSource={multiSource} onClose={() => setSelectedId(null)} onPost={addUpdate} />;
+  const detail = selected && <EventDetail event={selected} me={me} multiSource={multiSource} people={live?.people} live={!!live} onClose={() => setSelectedId(null)} onPost={addUpdate} />;
 
   return (
+    <PrimaryCtx.Provider value={live?.primary ?? PRIMARY_PRACTICE.name}>
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="Days since injury" value={Math.round((Date.now() - doiT) / DAY).toLocaleString()} />
@@ -170,6 +203,7 @@ export function TimelineTab({ events: initial, doi, me, multiSource }: { events:
         </Sheet>
       )}
     </div>
+    </PrimaryCtx.Provider>
   );
 }
 
@@ -182,8 +216,8 @@ function Stat({ label, value }: { label: string; value: React.ReactNode }) {
   );
 }
 
-function sourceTone(source: string) {
-  return source === PRIMARY_PRACTICE.name ? 'bg-blue-50 text-blue-700 ring-blue-600/20' : 'bg-violet-50 text-violet-700 ring-violet-600/20';
+function sourceTone(source: string, primary: string = PRIMARY_PRACTICE.name) {
+  return source === primary ? 'bg-blue-50 text-blue-700 ring-blue-600/20' : 'bg-violet-50 text-violet-700 ring-violet-600/20';
 }
 
 function Strip({ events, selectedId, onSelect, multiSource }: { events: TimelineEvent[]; selectedId: string | null; onSelect: (id: string) => void; multiSource: boolean }) {
@@ -200,6 +234,7 @@ function Strip({ events, selectedId, onSelect, multiSource }: { events: Timeline
     return () => { el.removeEventListener('scroll', upd); window.removeEventListener('resize', upd); };
   }, [events.length]);
   const by = (d: number) => ref.current?.scrollBy({ left: d, behavior: 'smooth' });
+  const primary = React.useContext(PrimaryCtx);
 
   return (
     <div className="rounded-xl border bg-card p-4 shadow-surface">
@@ -249,7 +284,7 @@ function Strip({ events, selectedId, onSelect, multiSource }: { events: Timeline
                 <p className="truncate text-sm font-semibold">{e.title}</p>
                 {e.facility && <p className="truncate text-xs text-slate-600">{e.facility.name}</p>}
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  {multiSource && <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset', sourceTone(e.source))}>{e.source}</span>}
+                  {multiSource && <span className={cn('rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset', sourceTone(e.source, primary))}>{e.source}</span>}
                   <span className="text-[11px] text-slate-600">{e.status}</span>
                   {!!e.cost && <span className="ml-auto text-xs font-semibold tabular text-emerald-700">{fmtMoney(e.cost)}</span>}
                 </div>
@@ -386,15 +421,20 @@ function Charges({ events, selectedId, onSelect }: { events: TimelineEvent[]; se
   );
 }
 
-function EventDetail({ event: e, me, multiSource, onClose, onPost }: { event: TimelineEvent; me: string; multiSource: boolean; onClose: () => void; onPost: (id: string, body: string, parent?: string) => void }) {
+function EventDetail({ event: e, me, multiSource, people, live, onClose, onPost }: {
+  event: LiveEvent; me: string; multiSource: boolean; people?: Person[]; live: boolean; onClose: () => void; onPost: (id: string, body: string, parent?: string) => void;
+}) {
   const Icon = ICON[e.category];
+  const primary = React.useContext(PrimaryCtx);
+  const canPost = !live || e.canPost !== false;
+  const body = (text: string) => (isHtml(text) ? <RichText html={text} me={me} /> : <MentionText text={text} me={me} />);
   const [draft, setDraft] = React.useState('');
   const [open, setOpen] = React.useState<Record<string, boolean>>({});
   const [replyTo, setReplyTo] = React.useState<string | null>(null);
   const [reply, setReply] = React.useState('');
   const post = () => { if (!draft.trim()) { toast.error('Please enter update text'); return; } onPost(e.id, draft.trim()); setDraft(''); };
   const fileLink = (f: string) => (
-    <button key={f} onClick={() => toast(`Opening ${f} in a new tab (preview)`)} className="flex items-center gap-1.5 text-xs text-blue-700 hover:underline"><FileText className="h-3 w-3" /> {f} <ExternalLink className="h-3 w-3" /></button>
+    <button key={f} onClick={() => (live && e.fileIds?.[f] ? openLiveFile(e.fileIds[f]) : toast(`Opening ${f} in a new tab (preview)`))} className="flex items-center gap-1.5 text-xs text-blue-700 hover:underline"><FileText className="h-3 w-3" /> {f} <ExternalLink className="h-3 w-3" /></button>
   );
   return (
     <motion.div key={e.id} initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }} className="rounded-xl border bg-card shadow-surface">
@@ -403,7 +443,7 @@ function EventDetail({ event: e, me, multiSource, onClose, onPost }: { event: Ti
         <div className="min-w-0 flex-1">
           <p className="font-semibold leading-tight">{e.title}</p>
           <p className="text-xs tabular text-muted-foreground">{fmtDate(e.date)} · {e.status}</p>
-          {multiSource && <span className={cn('mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset', sourceTone(e.source))}>{e.source}</span>}
+          {multiSource && <span className={cn('mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset', sourceTone(e.source, primary))}>{e.source}</span>}
         </div>
         <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onClose} aria-label="Close details"><X className="h-4 w-4" /></Button>
       </div>
@@ -453,9 +493,9 @@ function EventDetail({ event: e, me, multiSource, onClose, onPost }: { event: Ti
                   <span className="text-xs font-medium">{u.author}</span>
                   <span className="ml-auto text-[11px] text-muted-foreground">{fmtDateTime(u.at)}</span>
                 </div>
-                <MentionText text={u.body} me={me} />
+                {body(u.body)}
                 <div className="mt-1.5 flex gap-3 text-xs">
-                  <button className="text-blue-700 hover:underline" onClick={() => { setReplyTo(replyTo === u.id ? null : u.id); setReply(''); }}>Reply</button>
+                  {canPost && <button className="text-blue-700 hover:underline" onClick={() => { setReplyTo(replyTo === u.id ? null : u.id); setReply(''); }}>Reply</button>}
                   {u.replies.length > 0 && (
                     <button className="flex items-center gap-0.5 text-muted-foreground hover:text-foreground" onClick={() => setOpen(o => ({ ...o, [u.id]: !o[u.id] }))} aria-expanded={!!open[u.id]}>
                       {open[u.id] ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />} {u.replies.length} {u.replies.length === 1 ? 'reply' : 'replies'}
@@ -464,12 +504,12 @@ function EventDetail({ event: e, me, multiSource, onClose, onPost }: { event: Ti
                 </div>
                 {open[u.id] && (
                   <ul className="mt-2 space-y-2 border-l-2 pl-3">
-                    {u.replies.map(rp => <li key={rp.id}><p className="text-[11px] text-muted-foreground"><span className="font-medium text-foreground">{rp.author}</span> · {fmtDateTime(rp.at)}</p><MentionText text={rp.body} me={me} /></li>)}
+                    {u.replies.map(rp => <li key={rp.id}><p className="text-[11px] text-muted-foreground"><span className="font-medium text-foreground">{rp.author}</span> · {fmtDateTime(rp.at)}</p>{body(rp.body)}</li>)}
                   </ul>
                 )}
                 {replyTo === u.id && (
                   <div className="mt-2 space-y-1.5">
-                    <MentionComposer value={reply} onChange={setReply} rows={2} autoFocus placeholder="Write a reply" onSubmit={() => { if (reply.trim()) { onPost(e.id, reply.trim(), u.id); setReplyTo(null); setOpen(o => ({ ...o, [u.id]: true })); } }} />
+                    <MentionComposer value={reply} onChange={setReply} rows={2} autoFocus people={people} placeholder="Write a reply" onSubmit={() => { if (reply.trim()) { onPost(e.id, reply.trim(), u.id); setReplyTo(null); setOpen(o => ({ ...o, [u.id]: true })); } }} />
                     <div className="flex justify-end gap-2">
                       <Button size="sm" variant="ghost" onClick={() => setReplyTo(null)}>Cancel</Button>
                       <Button size="sm" disabled={!reply.trim()} onClick={() => { onPost(e.id, reply.trim(), u.id); setReplyTo(null); setOpen(o => ({ ...o, [u.id]: true })); }}>Reply</Button>
@@ -479,10 +519,12 @@ function EventDetail({ event: e, me, multiSource, onClose, onPost }: { event: Ti
               </li>
             ))}
           </ul>
-          <div className="mt-3 space-y-1.5">
-            <MentionComposer value={draft} onChange={setDraft} rows={2} onSubmit={post} placeholder="Add an update to this event" />
-            <div className="flex justify-end"><Button size="sm" onClick={post}><Send className="h-3.5 w-3.5" /> Post update</Button></div>
-          </div>
+          {canPost && (
+            <div className="mt-3 space-y-1.5">
+              <MentionComposer value={draft} onChange={setDraft} rows={2} onSubmit={post} people={people} placeholder="Add an update to this event" />
+              <div className="flex justify-end"><Button size="sm" onClick={post}><Send className="h-3.5 w-3.5" /> Post update</Button></div>
+            </div>
+          )}
         </div>
       </div>
     </motion.div>

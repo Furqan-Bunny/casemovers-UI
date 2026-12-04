@@ -17,21 +17,40 @@ import { fmtDate } from '../../_mock/data';
 import { COMPANY_CONTACTS, COMPANY_MEMBERS, type CompanyMember } from '../../_mock/users';
 import { ConfirmDialog, CredentialsDialog, UserAvatar, makePassword, type ConfirmState, type Credentials } from './dialogs';
 import { StatusBadge } from './users-directory';
+import { useLiveAction } from '../live-api';
 
 const COMPANY = 'Harbor Legal Group';
 const DOMAIN = 'harbor-legal.example';
 const ROLES = ['Attorney', 'Provider', 'Non-provider', 'Other'];
 
-export function CompanyUsers() {
-  const [members, setMembers] = React.useState<CompanyMember[]>(COMPANY_MEMBERS);
+type Member = CompanyMember & { type?: 'external' | 'attorney' | 'internal' };
+/** Live mode (AWS database): the company admin's own company and its users. */
+export interface CompanyUsersLive {
+  company: { id: string; name: string; domain: string };
+  members: Member[];
+}
+
+export function CompanyUsers({ live }: { live?: CompanyUsersLive } = {}) {
+  const run = useLiveAction();
+  const COMPANY = live?.company.name ?? 'Harbor Legal Group';
+  const DOMAIN = live?.company.domain ?? 'harbor-legal.example';
+  const [members, setMembers] = React.useState<Member[]>(live?.members ?? COMPANY_MEMBERS);
+  React.useEffect(() => { if (live) setMembers(live.members); }, [live]);
+  const [credsTitle, setCredsTitle] = React.useState<string | undefined>(undefined);
+  const path = (m: Member) => `/users/${encodeURIComponent(m.id)}`;
+  const showCreds = (title: string, r: { name?: string; email?: string; tempPassword?: string } | null) => {
+    if (!r?.tempPassword || !r.email) return;
+    setCredsTitle(title);
+    setCreds({ name: r.name || r.email, email: r.email, password: r.tempPassword });
+  };
   const [addOpen, setAddOpen] = React.useState(false);
   const [creds, setCreds] = React.useState<Credentials | null>(null);
   const [confirm, setConfirm] = React.useState<ConfirmState | null>(null);
-  const [editRole, setEditRole] = React.useState<CompanyMember | null>(null);
+  const [editRole, setEditRole] = React.useState<Member | null>(null);
 
   const patch = (id: string, p: Partial<CompanyMember>) => setMembers(ms => ms.map(m => (m.id === id ? { ...m, ...p } : m)));
 
-  const columns: ColumnDef<CompanyMember, any>[] = [
+  const columns: ColumnDef<Member, any>[] = [
     {
       id: 'user',
       accessorFn: m => `${m.name} ${m.email}`,
@@ -68,26 +87,35 @@ export function CompanyUsers() {
           <div className="text-right">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-8 w-8" disabled={m.you} aria-label={`Actions for ${m.name}`} title={m.you ? 'You cannot change your own account here' : undefined}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" disabled={m.you || (!!live && m.role === 'Company admin')} aria-label={`Actions for ${m.name}`} title={m.you ? 'You cannot change your own account here' : undefined}>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
                 <DropdownMenuLabel className="text-xs text-muted-foreground">{m.name}</DropdownMenuLabel>
-                <DropdownMenuItem onClick={() => setEditRole(m)}><Pencil className="h-4 w-4" /> Change role</DropdownMenuItem>
-                {m.status === 'Pending' && <DropdownMenuItem onClick={() => toast.success(`Invitation re-sent to ${m.email}`)}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
+                {!(live && m.type === 'attorney') && <DropdownMenuItem onClick={() => setEditRole(m)}><Pencil className="h-4 w-4" /> Change role</DropdownMenuItem>}
+                {(m.status === 'Pending' || (live && m.status === 'Expired')) && <DropdownMenuItem onClick={async () => {
+                  if (!live) { toast.success(`Invitation re-sent to ${m.email}`); return; }
+                  showCreds('Invitation renewed', await run(path(m), 'PATCH', { type: m.type, action: 'resend' }, `Invitation renewed for ${m.email}`));
+                }}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
                 {m.status === 'Active' && (
                   <DropdownMenuItem
-                    onClick={() => setConfirm({ title: `Revoke access for ${m.name}?`, description: 'They are signed out and cannot sign in until you restore access.', confirmLabel: 'Revoke access', destructive: true, onConfirm: () => { patch(m.id, { status: 'Revoked' }); toast.success('Access revoked'); } })}
+                    onClick={() => setConfirm({ title: `Revoke access for ${m.name}?`, description: 'They are signed out and cannot sign in until you restore access.', confirmLabel: 'Revoke access', destructive: true, onConfirm: () => {
+                      if (live) { run(path(m), 'PATCH', { type: m.type, action: 'revoke' }, 'Access revoked'); return; }
+                      patch(m.id, { status: 'Revoked' }); toast.success('Access revoked');
+                    } })}
                   >
                     <Ban className="h-4 w-4" /> Revoke access
                   </DropdownMenuItem>
                 )}
-                {m.status === 'Revoked' && <DropdownMenuItem onClick={() => { patch(m.id, { status: 'Active' }); toast.success('Access restored'); }}><RotateCcw className="h-4 w-4" /> Restore access</DropdownMenuItem>}
+                {m.status === 'Revoked' && <DropdownMenuItem onClick={() => { if (live) { run(path(m), 'PATCH', { type: m.type, action: 'restore' }, 'Access restored'); return; } patch(m.id, { status: 'Active' }); toast.success('Access restored'); }}><RotateCcw className="h-4 w-4" /> Restore access</DropdownMenuItem>}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   className="text-rose-700"
-                  onClick={() => setConfirm({ title: `Delete ${m.name} permanently?`, description: 'Their account is removed. This cannot be undone.', confirmLabel: 'Delete user', destructive: true, onConfirm: () => { setMembers(ms => ms.filter(x => x.id !== m.id)); toast.success(`${m.name} deleted`); } })}
+                  onClick={() => setConfirm({ title: `Delete ${m.name} permanently?`, description: 'Their account is removed. This cannot be undone.', confirmLabel: 'Delete user', destructive: true, onConfirm: () => {
+                    if (live) { run(`${path(m)}?type=${m.type}`, 'DELETE', undefined, `${m.name} deleted`); return; }
+                    setMembers(ms => ms.filter(x => x.id !== m.id)); toast.success(`${m.name} deleted`);
+                  } })}
                 >
                   <Trash2 className="h-4 w-4" /> Delete user
                 </DropdownMenuItem>
@@ -135,21 +163,35 @@ export function CompanyUsers() {
 
       <AddMemberDialog
         open={addOpen}
+        company={COMPANY}
+        domain={DOMAIN}
+        live={!!live}
         onClose={() => setAddOpen(false)}
-        onCreated={m => {
+        onCreated={async m => {
+          if (live) {
+            const r = await run<{ name: string; email: string; tempPassword: string }>('/users', 'POST', { name: m.name, email: m.email, role: m.role }, `Invitation created for ${m.email}`);
+            if (!r) return false;
+            setAddOpen(false);
+            showCreds('User created', r);
+            return true;
+          }
           setMembers(ms => [...ms, m]);
           setAddOpen(false);
           setCreds({ name: m.name, email: m.email, password: makePassword(m.email) });
+          return true;
         }}
       />
-      <RoleDialog member={editRole} onClose={() => setEditRole(null)} onSave={(id, role) => { patch(id, { role }); toast.success('Role updated'); }} />
-      <CredentialsDialog creds={creds} onClose={() => setCreds(null)} />
+      <RoleDialog member={editRole} live={!!live} onClose={() => setEditRole(null)} onSave={(id, role) => {
+        if (live) { const m = members.find(x => x.id === id); if (m) run(path(m), 'PATCH', { type: m.type, action: 'role', role }, 'Role updated'); return; }
+        patch(id, { role }); toast.success('Role updated');
+      }} />
+      <CredentialsDialog creds={creds} onClose={() => { setCreds(null); setCredsTitle(undefined); }} title={credsTitle} />
       <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />
     </div>
   );
 }
 
-function AddMemberDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (m: CompanyMember) => void }) {
+function AddMemberDialog({ open, onClose, onCreated, company: COMPANY, domain: DOMAIN, live }: { open: boolean; onClose: () => void; onCreated: (m: CompanyMember) => boolean | Promise<boolean>; company: string; domain: string; live: boolean }) {
   const [contact, setContact] = React.useState('manual');
   const [name, setName] = React.useState('');
   const [email, setEmail] = React.useState('');
@@ -175,8 +217,13 @@ function AddMemberDialog({ open, onClose, onCreated }: { open: boolean; onClose:
     }
     setDomainWarn(false);
     setSending(true);
+    const m: CompanyMember = { id: `cm-${Date.now()}`, name: name.trim(), email: email.trim().toLowerCase(), role: role === 'Other' ? `Other: ${custom.trim()}` : role, status: 'Pending' };
+    if (live) {
+      Promise.resolve(onCreated(m)).finally(() => setSending(false));
+      return;
+    }
     setTimeout(() => {
-      onCreated({ id: `cm-${Date.now()}`, name: name.trim(), email: email.trim().toLowerCase(), role: role === 'Other' ? `Other: ${custom.trim()}` : role, status: 'Pending' });
+      onCreated(m);
     }, 600);
   };
 
@@ -190,7 +237,7 @@ function AddMemberDialog({ open, onClose, onCreated }: { open: boolean; onClose:
           </DialogHeader>
           {error && <p className="flex gap-2 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-800 ring-1 ring-inset ring-rose-600/20"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {error}</p>}
           <div className="space-y-3">
-            <div className="space-y-1.5">
+            {!live && <div className="space-y-1.5">
               <Label>Pick from the contact directory</Label>
               <Select
                 value={contact}
@@ -208,7 +255,7 @@ function AddMemberDialog({ open, onClose, onCreated }: { open: boolean; onClose:
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </div>}
             <div className="space-y-1.5"><Label htmlFor="cm-name">Full name <span className="text-rose-600">*</span></Label><Input id="cm-name" value={name} onChange={e => setName(e.target.value)} placeholder="Jordan Lane" /></div>
             <div className="space-y-1.5"><Label htmlFor="cm-email">Email <span className="text-rose-600">*</span></Label><Input id="cm-email" type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder={`name@${DOMAIN}`} /></div>
             <div className="grid grid-cols-2 gap-3">
@@ -251,7 +298,7 @@ function AddMemberDialog({ open, onClose, onCreated }: { open: boolean; onClose:
   );
 }
 
-function RoleDialog({ member, onClose, onSave }: { member: CompanyMember | null; onClose: () => void; onSave: (id: string, role: string) => void }) {
+function RoleDialog({ member, onClose, onSave, live }: { member: CompanyMember | null; onClose: () => void; onSave: (id: string, role: string) => void; live?: boolean }) {
   const [role, setRole] = React.useState('');
   const [custom, setCustom] = React.useState('');
   React.useEffect(() => {
@@ -269,7 +316,7 @@ function RoleDialog({ member, onClose, onSave }: { member: CompanyMember | null;
         </DialogHeader>
         <Select value={role} onValueChange={setRole}>
           <SelectTrigger><SelectValue /></SelectTrigger>
-          <SelectContent>{ROLES.map(r => <SelectItem key={r} value={r}>{r}</SelectItem>)}</SelectContent>
+          <SelectContent>{(live ? ROLES.filter(r => r !== 'Attorney') : ROLES).map(r => <SelectItem key={r} value={r}>{r}</SelectItem>)}</SelectContent>
         </Select>
         {role === 'Other' && <Input value={custom} onChange={e => setCustom(e.target.value)} placeholder="e.g. Paralegal" />}
         <DialogFooter>

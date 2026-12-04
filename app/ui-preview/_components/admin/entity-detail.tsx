@@ -25,13 +25,23 @@ import { CLIENTS, EXT_COMPANIES, companyMembers, type CompanyMember, type Previe
 import { DASHBOARDS, LOGS, USERS, fmtDate, fmtDateTime, initials } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { BackLink, CredentialsDialog, Field, InfoRow, StatusBadge, tempPassword, useConfirm, type ConfirmSpec } from './shared';
+import { useRouter } from 'next/navigation';
+import { useLiveAction } from '../live-api';
+import { openLivePreview } from '../users/live-preview';
+import type { CompanyDetailData, UserDetailData } from '@/lib/v2/repo/clients-types';
+
+const NOT_LIVE = 'This action is not connected to the database yet.';
 
 type EntityType = 'company' | 'external' | 'internal' | 'attorney';
 
 const DASH_OPTIONS = ['Not assigned', ...DASHBOARDS.filter(d => d.active).map(d => d.name)];
 
-function timeAgo(iso: string) {
-  const diff = new Date('2026-12-02T10:00:00Z').getTime() - new Date(iso).getTime();
+/** Lock details the live user detail carries (lib/v2/repo/entity-detail.ts). */
+type LockedUser = { lockedAt?: string | null; lockedBy?: string | null; lockReason?: string | null };
+const lockPath = (id: string) => `/users/${encodeURIComponent(id)}/lock`;
+
+function timeAgo(iso: string, live?: boolean) {
+  const diff = (live ? Date.now() : new Date('2026-12-02T10:00:00Z').getTime()) - new Date(iso).getTime();
   const h = Math.floor(diff / 3600000);
   if (h < 1) return 'just now';
   if (h < 24) return `${h}h ago`;
@@ -39,7 +49,12 @@ function timeAgo(iso: string) {
   return d < 30 ? `${d}d ago` : fmtDate(iso);
 }
 
-export function EntityDetail({ type, id }: { type: EntityType; id: string }) {
+export function EntityDetail({ type, id, live }: { type: EntityType; id: string; live?: CompanyDetailData | UserDetailData }) {
+  if (live) {
+    if (type === 'company' && 'company' in live) return <CompanyDetail company={live.company} live={live} />;
+    if (type !== 'company' && 'user' in live) return <UserDetail userId={live.user.id} type={type} live={live} />;
+    return <NotFound />;
+  }
   if (type === 'company') {
     const co = EXT_COMPANIES.find(c => c.id === id);
     if (!co) return <NotFound />;
@@ -61,9 +76,18 @@ function NotFound() {
 
 /* ================= Company ================= */
 
-function CompanyDetail({ company }: { company: PreviewCompany }) {
+function CompanyDetail({ company, live }: { company: PreviewCompany; live?: CompanyDetailData }) {
   const [co, setCo] = React.useState(company);
-  const [members, setMembers] = React.useState<CompanyMember[]>(() => companyMembers(company.id));
+  const [members, setMembers] = React.useState<CompanyMember[]>(() => live?.members ?? companyMembers(company.id));
+  React.useEffect(() => { if (live) { setCo(live.company); setMembers(live.members); } }, [live]);
+  const run = useLiveAction();
+  const coPath = `/entity/company/${encodeURIComponent(company.id)}`;
+  const memberPath = (m: CompanyMember) => `/entity/${m.memberType}/${encodeURIComponent(m.id)}`;
+  const memberRun = async (m: CompanyMember, action: string, ok: string, extra: Record<string, unknown> = {}) => {
+    const r = await run<{ email?: string; password?: string }>(memberPath(m), 'POST', { action, ...extra }, ok);
+    if (r?.password && r.email) setCreds({ email: r.email, password: r.password });
+    return r;
+  };
   const [inviteOpen, setInviteOpen] = React.useState(false);
   const [adminOpen, setAdminOpen] = React.useState(false);
   const [creds, setCreds] = React.useState<{ email: string; password: string } | null>(null);
@@ -71,13 +95,15 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
   const [tab, setTab] = React.useState('users');
   const [confirm, confirmNode] = useConfirm();
   const admin = members.find(m => m.isAdmin);
-  const practices = CLIENTS.filter(c => co.practices.includes(c.id));
+  const allPractices: { id: string; name: string; status: string }[] = live?.practices ?? CLIENTS;
+  const practices = allPractices.filter(c => co.practices.includes(c.id));
   const [addPractice, setAddPractice] = React.useState('');
 
   const patchMembers = (ids: string[], p: Partial<CompanyMember>) => setMembers(ms => ms.map(m => (ids.includes(m.id) ? { ...m, ...p } : m)));
 
   // Each bulk action: who it applies to, what it does, and why others are skipped.
-  const runBulk = (rows: CompanyMember[], clear: () => void, spec: { title: string; label: string; lines: string[]; destructive?: boolean; eligible: (m: CompanyMember) => string | null; apply: (ids: string[]) => void; done: string }) => {
+  const runBulk = (rows: CompanyMember[], clear: () => void, spec: { title: string; label: string; lines: string[]; destructive?: boolean; eligible: (m: CompanyMember) => string | null; apply: (ids: string[]) => void; done: string; liveAction?: string; liveLock?: boolean }) => {
+    if (live && !spec.liveAction && spec.liveLock === undefined) return void toast.info(`${spec.done}: ${NOT_LIVE}`);
     const ok = rows.filter(m => !spec.eligible(m));
     const skipped = rows.filter(m => spec.eligible(m));
     confirm({
@@ -96,7 +122,19 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
           )}
         </>
       ),
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live && (spec.liveAction || spec.liveLock !== undefined)) {
+          let done = 0;
+          for (const m of ok) {
+            const r = spec.liveLock !== undefined
+              ? await run(lockPath(m.id), 'POST', { type: m.memberType, lock: spec.liveLock })
+              : await run(memberPath(m), 'POST', { action: spec.liveAction });
+            if (r) done++;
+          }
+          clear();
+          if (done) toast.success(`${spec.done}: done for ${done} user${done === 1 ? '' : 's'}${skipped.length ? `, ${skipped.length} skipped` : ''}`);
+          return;
+        }
         spec.apply(ok.map(m => m.id));
         clear();
         toast.success(`${spec.done}: done for ${ok.length} user${ok.length === 1 ? '' : 's'}${skipped.length ? `, ${skipped.length} skipped` : ''}`);
@@ -126,10 +164,10 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
       {
         accessorKey: 'dashboard',
         header: 'Dashboard',
-        cell: ({ row }) => <DashboardCell m={row.original} onAssign={d => { patchMembers([row.original.id], { dashboard: d }); toast.success(`${row.original.name} now uses ${d === 'Not assigned' ? 'no dashboard' : d}`); }} />,
+        cell: ({ row }) => <DashboardCell m={row.original} live={!!live} onAssign={d => { if (live) return void toast.info(`Assigning dashboards: ${NOT_LIVE}`); patchMembers([row.original.id], { dashboard: d }); toast.success(`${row.original.name} now uses ${d === 'Not assigned' ? 'no dashboard' : d}`); }} />,
       },
       { id: 'mfa', accessorFn: r => (r.mfa ? 'On' : 'Off'), header: '2FA', cell: ({ getValue }) => <StatusBadge value={getValue()} /> },
-      { accessorKey: 'lastLogin', header: 'Last sign-in', cell: ({ getValue }) => <span className="tabular text-muted-foreground">{getValue() ? timeAgo(getValue()) : 'Never'}</span> },
+      { accessorKey: 'lastLogin', header: 'Last sign-in', cell: ({ getValue }) => <span className="tabular text-muted-foreground">{getValue() ? timeAgo(getValue(), !!live) : 'Never'}</span> },
       { accessorKey: 'logins', header: 'Sign-ins', cell: ({ getValue }) => <span className="tabular">{getValue()}</span> },
       {
         id: 'actions',
@@ -145,6 +183,7 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
 
   function memberAction(a: string, m: CompanyMember) {
     const one = (spec: ConfirmSpec) => confirm(spec);
+    if (live) return liveMemberAction(a, m, one);
     switch (a) {
       case 'preview':
         toast.success(`Opening the portal as ${m.name} (read-only preview)`);
@@ -182,11 +221,32 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
     }
   }
 
+  function liveMemberAction(a: string, m: CompanyMember, one: (spec: ConfirmSpec) => void) {
+    const signedOut = <><p>Their current password stops working and they are signed out of the portal.</p><p>They are signed out of the Chrome extension too, within a minute.</p></>;
+    switch (a) {
+      case '2fa': setMfaUser(m); break;
+      case 'activity': setTab('activity'); break;
+      case 'reset':
+        if (m.mfa) return void toast.warning('2FA is on for this user. Password reset is blocked until temporary-password sign-in also asks for the 2FA code.');
+        one({ title: `Reset password for ${m.name}?`, confirmLabel: 'Reset password', description: signedOut, onConfirm: () => void memberRun(m, 'reset', 'Password reset. Share the temporary password below.') });
+        break;
+      case 'resend': void memberRun(m, 'resend', 'Invitation renewed. Share the temporary password below.'); break;
+      case 'revoke': one({ title: `Revoke access for ${m.name}?`, confirmLabel: 'Revoke access', destructive: true, description: <p>They can no longer sign in and are signed out now. You can restore access later.</p>, onConfirm: () => void memberRun(m, 'revoke', 'Access revoked') }); break;
+      case 'restore': one({ title: `Restore access for ${m.name}?`, confirmLabel: 'Restore access', description: <p>They can sign in again with their existing password.</p>, onConfirm: () => void memberRun(m, 'restore', 'Access restored') }); break;
+      case 'delete': one({ title: `Permanently delete ${m.name}?`, confirmLabel: 'Delete permanently', destructive: true, description: <><p>This cannot be undone. Their account and dashboard assignment are removed.</p><p>To stop access but keep the account, revoke access instead.</p></>, onConfirm: () => void memberRun(m, 'delete', 'User deleted') }); break;
+      case 'preview': void openLivePreview(m.memberType, m.id, m.name); break;
+      case 'lock': one({ title: `Lock ${m.name}?`, confirmLabel: 'Lock', destructive: true, description: <><p>They are signed out of the portal and the extension now and cannot sign in until unlocked.</p><p>Their account, settings and history are kept.</p></>, onConfirm: () => void run(lockPath(m.id), 'POST', { type: m.memberType, lock: true }, 'Account locked') }); break;
+      case 'unlock': void run(lockPath(m.id), 'POST', { type: m.memberType, lock: false }, 'Account unlocked. They can sign in with their existing password.'); break;
+      default: toast.info(NOT_LIVE);
+    }
+  }
+
   const logs = React.useMemo(() => {
+    if (live) return live.logs;
     const names = new Set(members.map(m => m.name));
     const own = LOGS.filter(l => names.has(l.user));
     return own.length ? own : LOGS.filter((_, i) => i % 7 === Number(co.id.replace('co', '')) % 7).slice(0, 30);
-  }, [members, co.id]);
+  }, [members, co.id, live]);
 
   return (
     <div>
@@ -200,7 +260,7 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" asChild><a href={`mailto:${co.adminEmail}`}><Mail className="h-4 w-4" /> Email admin</a></Button>
-          <Button onClick={() => setInviteOpen(true)}><UserPlus className="h-4 w-4" /> Invite user</Button>
+          <Button onClick={() => (live ? toast.info(`Inviting from this page: ${NOT_LIVE} Use All users to invite.`) : setInviteOpen(true))}><UserPlus className="h-4 w-4" /> Invite user</Button>
         </div>
       </div>
 
@@ -209,7 +269,7 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
         <div className="rounded-xl border bg-card p-4 shadow-surface">
           <div className="mb-3 flex items-center justify-between">
             <p className="flex items-center gap-1.5 text-sm font-semibold"><Crown className="h-4 w-4 text-amber-500" /> Company admin</p>
-            <Button size="sm" variant="outline" onClick={() => setAdminOpen(true)}>{admin ? 'Change' : 'Add admin'}</Button>
+            <Button size="sm" variant="outline" onClick={() => (live ? toast.info(`Changing the company admin: ${NOT_LIVE}`) : setAdminOpen(true))}>{admin ? 'Change' : 'Add admin'}</Button>
           </div>
           {admin ? (
             <div className="flex items-center gap-3">
@@ -234,7 +294,7 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
             {practices.map(p => (
               <Badge key={p.id} variant="brand" className="gap-1">
                 {p.name}
-                <button aria-label={`Unlink ${p.name}`} onClick={() => confirm({ title: `Unlink ${p.name}?`, destructive: true, confirmLabel: 'Unlink', description: <p>Members of {co.name} lose access to this practice's boards.</p>, onConfirm: () => { setCo(c => ({ ...c, practices: c.practices.filter(x => x !== p.id) })); toast.success('Practice unlinked'); } })}><X className="h-3 w-3" /></button>
+                <button aria-label={`Unlink ${p.name}`} onClick={() => confirm({ title: `Unlink ${p.name}?`, destructive: true, confirmLabel: 'Unlink', description: <p>Members of {co.name} lose access to this practice's boards.</p>, onConfirm: () => { if (live) return void run(coPath, 'POST', { action: 'unlink', clientId: p.id }, 'Practice unlinked'); setCo(c => ({ ...c, practices: c.practices.filter(x => x !== p.id) })); toast.success('Practice unlinked'); } })}><X className="h-3 w-3" /></button>
               </Badge>
             ))}
             {!practices.length && <span className="text-sm text-muted-foreground">None</span>}
@@ -242,9 +302,9 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
           <div className="flex gap-2">
             <Select value={addPractice} onValueChange={setAddPractice}>
               <SelectTrigger className="h-8"><SelectValue placeholder="Link a practice" /></SelectTrigger>
-              <SelectContent>{CLIENTS.filter(c => c.status === 'Active' && !co.practices.includes(c.id)).map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
+              <SelectContent>{allPractices.filter(c => c.status === 'Active' && !co.practices.includes(c.id)).map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}</SelectContent>
             </Select>
-            <Button size="sm" variant="outline" disabled={!addPractice} onClick={() => { setCo(c => ({ ...c, practices: [...c.practices, addPractice] })); setAddPractice(''); toast.success('Practice linked'); }}><Plus className="h-3.5 w-3.5" /> Link</Button>
+            <Button size="sm" variant="outline" disabled={!addPractice} onClick={async () => { if (live) { if (await run(coPath, 'POST', { action: 'link', clientId: addPractice }, 'Practice linked')) setAddPractice(''); return; } setCo(c => ({ ...c, practices: [...c.practices, addPractice] })); setAddPractice(''); toast.success('Practice linked'); }}><Plus className="h-3.5 w-3.5" /> Link</Button>
           </div>
         </div>
       </div>
@@ -270,12 +330,12 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
               <>
                 <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Remove custom dashboard for {n}?', label: 'Remove dashboard', lines: ['They go back to the dashboard set for their role.', 'The removed dashboard is saved in the audit log, so it can be recovered.'], eligible: m => (m.dashboard === 'Custom' ? null : 'No custom dashboard'), apply: ids => patchMembers(ids, { dashboard: 'External – provider' }), done: 'Remove dashboard' })}><Undo2 className="h-3.5 w-3.5" /> Remove dashboard</Button>
                 <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Reset password for {n}?', label: 'Reset password', lines: ['Their current password stops working and they are signed out of the portal.', 'Each user gets an email with a new temporary password.'], eligible: m => notAdmin(m) || (m.mfa ? '2FA is on' : null), apply: () => {}, done: 'Reset password' })}><KeyRound className="h-3.5 w-3.5" /> Reset password</Button>
-                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Lock {n}?', label: 'Lock', destructive: true, lines: ['Their current password stops working and they are signed out of the portal.', 'They are signed out of the Chrome extension too, within a minute.'], eligible: m => notAdmin(m) || (m.status === 'Locked' ? 'Already locked' : null), apply: ids => patchMembers(ids, { status: 'Locked' }), done: 'Locked' })}><Lock className="h-3.5 w-3.5" /> Lock</Button>
-                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Unlock {n}?', label: 'Unlock', lines: ['They can sign in again with their existing password.'], eligible: m => (m.status === 'Locked' ? null : 'Not locked'), apply: ids => patchMembers(ids, { status: 'Active' }), done: 'Unlocked' })}><Unlock className="h-3.5 w-3.5" /> Unlock</Button>
+                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Lock {n}?', label: 'Lock', destructive: true, lines: ['Their current password stops working and they are signed out of the portal.', 'They are signed out of the Chrome extension too, within a minute.'], eligible: m => notAdmin(m) || (m.status === 'Locked' ? 'Already locked' : null), apply: ids => patchMembers(ids, { status: 'Locked' }), done: 'Locked', liveLock: true })}><Lock className="h-3.5 w-3.5" /> Lock</Button>
+                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Unlock {n}?', label: 'Unlock', lines: ['They can sign in again with their existing password.'], eligible: m => (m.status === 'Locked' ? null : 'Not locked'), apply: ids => patchMembers(ids, { status: 'Active' }), done: 'Unlocked', liveLock: false })}><Unlock className="h-3.5 w-3.5" /> Unlock</Button>
                 <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Turn on 2FA for {n}?', label: 'Enable 2FA', lines: ['They will be asked for an SMS code at their next sign-in.'], eligible: m => (m.mfa ? 'Already on' : null), apply: ids => patchMembers(ids, { mfa: true }), done: 'Enable 2FA' })}><Shield className="h-3.5 w-3.5" /> Enable 2FA</Button>
-                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Turn off 2FA for {n}?', label: 'Disable 2FA', destructive: true, lines: ['They will sign in with their password only.'], eligible: m => (m.mfa ? null : 'Already off'), apply: ids => patchMembers(ids, { mfa: false }), done: 'Disable 2FA' })}><ShieldOff className="h-3.5 w-3.5" /> Disable 2FA</Button>
+                <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Turn off 2FA for {n}?', label: 'Disable 2FA', destructive: true, lines: ['They will sign in with their password only.'], eligible: m => (m.mfa ? null : 'Already off'), apply: ids => patchMembers(ids, { mfa: false }), done: 'Disable 2FA', liveAction: 'mfa-off' })}><ShieldOff className="h-3.5 w-3.5" /> Disable 2FA</Button>
                 <Button size="sm" variant="outline" onClick={() => runBulk(rows, clear, { title: 'Resend invitation to {n}?', label: 'Resend', lines: ['Each user gets a new invitation email with a new temporary password.'], eligible: m => (m.status === 'Pending' || m.status === 'Expired' ? null : 'Invite is not pending'), apply: ids => patchMembers(ids, { status: 'Pending' }), done: 'Resend invite' })}><Send className="h-3.5 w-3.5" /> Resend invite</Button>
-                <Button size="sm" variant="outline" className="text-rose-700" onClick={() => runBulk(rows, clear, { title: 'Permanently delete {n}?', label: 'Delete permanently', destructive: true, lines: ['This cannot be undone.', 'To stop access but keep the account, lock it instead.'], eligible: notAdmin, apply: ids => setMembers(ms => ms.filter(m => !ids.includes(m.id))), done: 'Deleted' })}><Trash2 className="h-3.5 w-3.5" /> Delete</Button>
+                <Button size="sm" variant="outline" className="text-rose-700" onClick={() => runBulk(rows, clear, { title: 'Permanently delete {n}?', label: 'Delete permanently', destructive: true, lines: ['This cannot be undone.', 'To stop access but keep the account, lock it instead.'], eligible: notAdmin, apply: ids => setMembers(ms => ms.filter(m => !ids.includes(m.id))), done: 'Deleted', liveAction: 'delete' })}><Trash2 className="h-3.5 w-3.5" /> Delete</Button>
               </>
             )}
             emptyTitle="No users yet"
@@ -310,15 +370,26 @@ function CompanyDetail({ company }: { company: PreviewCompany }) {
         }}
       />
       <CredentialsDialog creds={creds} onClose={() => setCreds(null)} title="Invitation created" />
-      <MemberMfaDialog member={mfaUser} onClose={() => setMfaUser(null)} onSave={(m, on) => { patchMembers([m.id], { mfa: on }); toast.success(`2FA has been ${on ? 'enabled' : 'disabled'} for ${m.name}`); }} />
+      <MemberMfaDialog member={mfaUser} onClose={() => setMfaUser(null)} onSave={(m, on, phone) => { if (live) return void memberRun(m, on ? 'mfa-on' : 'mfa-off', `2FA has been ${on ? 'enabled' : 'disabled'} for ${m.name}`, { phone }); patchMembers([m.id], { mfa: on }); toast.success(`2FA has been ${on ? 'enabled' : 'disabled'} for ${m.name}`); }} />
       {confirmNode}
     </div>
   );
 }
 
-function DashboardCell({ m, onAssign }: { m: CompanyMember; onAssign: (d: string) => void }) {
+function DashboardCell({ m, onAssign, live, settingsType }: { m: CompanyMember; onAssign: (d: string) => void; live?: boolean; settingsType?: string }) {
   const [open, setOpen] = React.useState(false);
   const variant = m.dashboard === 'Not assigned' ? 'neutral' : m.dashboard === 'Custom' ? 'brand' : 'info';
+  // Live mode: dashboards are assigned on the user's settings page (real dashboards, not the sample list).
+  if (live) {
+    return (
+      <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
+        <Badge variant={variant as any} className="gap-1"><LayoutDashboard className="h-3 w-3" /> {m.dashboard}</Badge>
+        <Button variant="ghost" size="icon" className="h-7 w-7" asChild>
+          <Link href={P('admin', `/users/${encodeURIComponent(m.id)}/settings?type=${settingsType ?? m.memberType}`)} aria-label="Edit dashboard"><Pencil className="h-3.5 w-3.5" /></Link>
+        </Button>
+      </div>
+    );
+  }
   return (
     <div className="flex items-center gap-1" onClick={e => e.stopPropagation()}>
       <Popover open={open} onOpenChange={setOpen}>
@@ -375,7 +446,7 @@ function MemberMenu({ m, onAction }: { m: CompanyMember; onAction: (a: string, m
   );
 }
 
-function ActivityList({ logs }: { logs: typeof LOGS }) {
+function ActivityList({ logs }: { logs: { id: string; at: string; user: string; action: string; category: string; ip: string; result: string }[] }) {
   const [q, setQ] = React.useState('');
   const [n, setN] = React.useState(15);
   const shown = logs.filter(l => `${l.user} ${l.action} ${l.ip}`.toLowerCase().includes(q.toLowerCase()));
@@ -562,7 +633,7 @@ function CompanyAdminDialog({ open, onOpenChange, company, members, onDone }: { 
   );
 }
 
-function MemberMfaDialog({ member, onClose, onSave }: { member: CompanyMember | null; onClose: () => void; onSave: (m: CompanyMember, on: boolean) => void }) {
+function MemberMfaDialog({ member, onClose, onSave }: { member: CompanyMember | null; onClose: () => void; onSave: (m: CompanyMember, on: boolean, phone?: string) => void }) {
   const [phone, setPhone] = React.useState('');
   const [err, setErr] = React.useState('');
   React.useEffect(() => { setPhone(''); setErr(''); }, [member]);
@@ -577,7 +648,7 @@ function MemberMfaDialog({ member, onClose, onSave }: { member: CompanyMember | 
         <Field label="Phone number" error={err} hint="SMS codes go to this number."><Input type="tel" value={phone} onChange={e => { setPhone(e.target.value); setErr(''); }} placeholder="+1 555 123 4567" /></Field>
         <DialogFooter className="gap-2">
           {member.mfa && <Button variant="outline" className="text-rose-700" onClick={() => { onSave(member, false); onClose(); }}>Turn off</Button>}
-          <Button onClick={() => { if (phone.replace(/\D/g, '').length < 10) return setErr('Please enter a valid phone number'); onSave(member, true); onClose(); }}>{member.mfa ? 'Update' : 'Turn on'}</Button>
+          <Button onClick={() => { if (phone.replace(/\D/g, '').length < 10) return setErr('Please enter a valid phone number'); onSave(member, true, phone.replace(/[^\d+]/g, '')); onClose(); }}>{member.mfa ? 'Update' : 'Turn on'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -586,19 +657,51 @@ function MemberMfaDialog({ member, onClose, onSave }: { member: CompanyMember | 
 
 /* ================= Single user (external / internal / attorney) ================= */
 
-function UserDetail({ userId, type }: { userId: string; type: Exclude<EntityType, 'company'> }) {
-  const base = USERS.find(u => u.id === userId)!;
+function UserDetail({ userId, type, live }: { userId: string; type: Exclude<EntityType, 'company'>; live?: UserDetailData }) {
+  const base = live
+    ? ({ ...live.user, type: 'External', practiceId: '', lastSignIn: live.user.lastSignIn ?? '', created: live.user.created ?? '' } as unknown as (typeof USERS)[number])
+    : USERS.find(u => u.id === userId)!;
   const [u, setU] = React.useState({ ...base, dashboard: base.dashboard, status: base.status as string });
+  React.useEffect(() => { if (live) setU({ ...base, dashboard: base.dashboard, status: base.status as string }); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [live]);
   const [mfaOpen, setMfaOpen] = React.useState(false);
+  const [creds, setCreds] = React.useState<{ email: string; password: string } | null>(null);
   const [confirm, confirmNode] = useConfirm();
+  const run = useLiveAction();
+  const router = useRouter();
   const logs = React.useMemo(() => {
+    if (live) return live.logs;
     const own = LOGS.filter(l => l.user === base.name);
     return own.length ? own : LOGS.filter((_, i) => i % 11 === Number(userId.replace(/\D/g, '')) % 11).slice(0, 20);
-  }, [base.name, userId]);
-  const member: CompanyMember = { id: u.id, name: u.name, email: u.email, role: u.subRole, status: u.status === 'Active' ? 'Active' : u.status === 'Invited' ? 'Pending' : u.status === 'Disabled' ? 'Revoked' : 'Expired', dashboard: u.dashboard, lastLogin: u.lastSignIn, logins: 0, docs: 0, mfa: u.mfa, isAdmin: false, memberType: 'external' };
+  }, [base.name, userId, live]);
+  const member: CompanyMember = { id: u.id, name: u.name, email: u.email, role: u.subRole, status: u.status === 'Active' ? 'Active' : u.status === 'Invited' ? 'Pending' : u.status === 'Disabled' ? 'Revoked' : u.status === 'Locked' ? 'Locked' : 'Expired', dashboard: u.dashboard, lastLogin: u.lastSignIn, logins: 0, docs: 0, mfa: u.mfa, isAdmin: false, memberType: type === 'attorney' ? 'attorney' : 'external' };
+  const lock = live ? (live.user as UserDetailData['user'] & LockedUser) : null;
   const typeLabel = type === 'external' ? 'External user' : type === 'internal' ? 'Internal user' : 'Attorney';
 
+  const userRun = async (action: string, ok: string, extra: Record<string, unknown> = {}) => {
+    const r = await run<{ email?: string; password?: string; deleted?: boolean }>(`/entity/${type}/${encodeURIComponent(u.id)}`, 'POST', { action, ...extra }, ok);
+    if (r?.password && r.email) setCreds({ email: r.email, password: r.password });
+    if (r?.deleted) router.push(P('admin', '/users'));
+    return r;
+  };
   const act = (a: string) => {
+    if (live) {
+      if (a === '2fa') return setMfaOpen(true);
+      if (a === 'activity') return document.getElementById('user-activity')?.scrollIntoView({ behavior: 'smooth' });
+      if (a === 'resend') return void userRun('resend', 'Invitation renewed. Share the temporary password below.');
+      if (a === 'reset' && u.mfa) return void toast.warning('2FA is on for this user. Password reset is blocked until temporary-password sign-in also asks for the 2FA code.');
+      const liveSpecs: Record<string, ConfirmSpec> = {
+        reset: { title: `Reset password for ${u.name}?`, confirmLabel: 'Reset password', description: <p>Their current password stops working and they are signed out of the portal and the extension.</p>, onConfirm: () => void userRun('reset', 'Password reset. Share the temporary password below.') },
+        revoke: { title: `Revoke access for ${u.name}?`, destructive: true, confirmLabel: 'Revoke access', description: <p>They can no longer sign in and are signed out now. You can restore access later.</p>, onConfirm: () => void userRun('revoke', 'Access revoked') },
+        restore: { title: `Restore access for ${u.name}?`, confirmLabel: 'Restore access', description: <p>They can sign in again with their existing password.</p>, onConfirm: () => void userRun('restore', 'Access restored') },
+        delete: { title: `Permanently delete ${u.name}?`, destructive: true, confirmLabel: 'Delete permanently', description: <p>This cannot be undone.</p>, onConfirm: () => void userRun('delete', 'User deleted') },
+      };
+      if (a === 'revoke' && u.status === 'Disabled') return confirm(liveSpecs.restore);
+      if (liveSpecs[a]) return confirm(liveSpecs[a]);
+      if (a === 'preview') return void openLivePreview(type, u.id, u.name);
+      if (a === 'unlock') return void run(lockPath(u.id), 'POST', { type, lock: false }, 'Account unlocked. They can sign in with their existing password.');
+      if (a === 'lock') return confirm({ title: `Lock ${u.name}?`, destructive: true, confirmLabel: 'Lock', description: <p>They are signed out everywhere now and cannot sign in until unlocked. Their account and settings are kept.</p>, onConfirm: () => void run(lockPath(u.id), 'POST', { type, lock: true }, 'Account locked') });
+      return void toast.info(NOT_LIVE);
+    }
     if (a === 'preview') return toast.success(`Opening the portal as ${u.name} (read-only preview)`);
     if (a === '2fa') return setMfaOpen(true);
     if (a === 'activity') return document.getElementById('user-activity')?.scrollIntoView({ behavior: 'smooth' });
@@ -651,18 +754,20 @@ function UserDetail({ userId, type }: { userId: string; type: Exclude<EntityType
             <InfoRow label="Email">{u.email}</InfoRow>
             <InfoRow label="Role">{u.subRole}</InfoRow>
             <InfoRow label="Status"><StatusBadge value={u.status} /></InfoRow>
+            {lock?.lockedAt && <InfoRow label="Locked">{fmtDateTime(lock.lockedAt)}{lock.lockedBy ? ` by ${lock.lockedBy}` : ''}{lock.lockReason ? ` · ${lock.lockReason}` : ''}</InfoRow>}
             <InfoRow label="Practice">{u.practice}</InfoRow>
             {u.company && <InfoRow label="Company">{u.company}</InfoRow>}
-            <InfoRow label="Assigned dashboard"><DashboardCell m={member} onAssign={d => { setU(x => ({ ...x, dashboard: d })); toast.success('Dashboard updated'); }} /></InfoRow>
+            <InfoRow label="Assigned dashboard"><DashboardCell m={member} live={!!live} settingsType={type} onAssign={d => { if (live) return void toast.info(`Assigning dashboards: ${NOT_LIVE}`); setU(x => ({ ...x, dashboard: d })); toast.success('Dashboard updated'); }} /></InfoRow>
             <InfoRow label="2FA">{u.mfa ? <Badge variant="success"><Shield className="h-3 w-3" /> On</Badge> : <Badge variant="neutral">Off</Badge>}</InfoRow>
-            <InfoRow label="Last portal access">{fmtDateTime(u.lastSignIn)}</InfoRow>
-            <InfoRow label="Last extension access">{type === 'attorney' ? '—' : fmtDateTime(new Date(new Date(u.lastSignIn).getTime() - 3600000 * 5).toISOString())}</InfoRow>
-            <InfoRow label="Created">{fmtDate(u.created)}</InfoRow>
+            <InfoRow label="Last portal access">{u.lastSignIn ? fmtDateTime(u.lastSignIn) : 'Never'}</InfoRow>
+            <InfoRow label="Last extension access">{live ? (live.user.lastExtension ? fmtDateTime(live.user.lastExtension) : '—') : type === 'attorney' ? '—' : fmtDateTime(new Date(new Date(u.lastSignIn).getTime() - 3600000 * 5).toISOString())}</InfoRow>
+            <InfoRow label="Created">{u.created ? fmtDate(u.created) : '—'}</InfoRow>
           </div>
         </TabsContent>
         <TabsContent value="activity" className="mt-4"><ActivityList logs={logs} /></TabsContent>
       </Tabs>
-      <MemberMfaDialog member={mfaOpen ? member : null} onClose={() => setMfaOpen(false)} onSave={(_, on) => { setU(x => ({ ...x, mfa: on })); toast.success(`2FA has been ${on ? 'enabled' : 'disabled'}`); }} />
+      <MemberMfaDialog member={mfaOpen ? member : null} onClose={() => setMfaOpen(false)} onSave={(_, on, phone) => { if (live) return void userRun(on ? 'mfa-on' : 'mfa-off', `2FA has been ${on ? 'enabled' : 'disabled'}`, { phone }); setU(x => ({ ...x, mfa: on })); toast.success(`2FA has been ${on ? 'enabled' : 'disabled'}`); }} />
+      <CredentialsDialog creds={creds} onClose={() => setCreds(null)} title="Temporary password" />
       {confirmNode}
     </div>
   );

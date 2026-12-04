@@ -19,8 +19,10 @@ import { BOARDS, CASE_STATUSES, PRACTICES } from '../../_mock/data';
 import { COPY_FROM_FIELDS, PATIENT_TEMPLATE_FIELDS, SUBMIT_COMPANIES, submitFieldsFor, type SubmitField } from '../../_mock/setup';
 import { Notice, SearchBox } from './common';
 import { DropLine, dragSource, dropTarget, useDnd, type DropPos } from '@/components/builder/dnd';
+import { useLiveAction } from '../live-api';
+import type { LiveSubmitCase } from '@/lib/v2/repo/submit-case-setup';
 
-type Company = (typeof SUBMIT_COMPANIES)[number];
+type Company = { id: string; name: string; type: string; users: number; practices: string[]; status: string; pageEnabled: boolean; routing: { enabled: boolean; allowed: string[]; defaultClientId: string; userSelectable: boolean } };
 
 const AUTOFILL = [
   { id: 'none', label: 'None (user fills in)' },
@@ -38,24 +40,33 @@ const move = <T,>(arr: T[], i: number, d: -1 | 1) => {
   return out;
 };
 
-export function SubmitCaseSetup() {
-  const [companies, setCompanies] = React.useState<Company[]>(SUBMIT_COMPANIES);
-  const [cid, setCid] = React.useState(SUBMIT_COMPANIES[0].id);
+export function SubmitCaseSetup({ live }: { live?: LiveSubmitCase }) {
+  const run = useLiveAction();
+  const PRACTICES_ = live?.practices ?? PRACTICES;
+  const [companies, setCompanies] = React.useState<Company[]>(live?.companies ?? SUBMIT_COMPANIES);
+  React.useEffect(() => { if (live) setCompanies(live.companies); }, [live]);
+  const [cid, setCid] = React.useState((live?.companies ?? SUBMIT_COMPANIES)[0]?.id ?? '');
   const [q, setQ] = React.useState('');
   const [typeF, setTypeF] = React.useState('all');
   const [tab, setTab] = React.useState('routing');
   const company = companies.find(c => c.id === cid)!;
   const [draft, setDraft] = React.useState(company);
-  React.useEffect(() => setDraft(companies.find(c => c.id === cid)!), [cid]); // eslint-disable-line react-hooks/exhaustive-deps
+  React.useEffect(() => setDraft(companies.find(c => c.id === cid)!), [cid, companies]); // eslint-disable-line react-hooks/exhaustive-deps
   const routingDirty = JSON.stringify(draft) !== JSON.stringify(company);
 
   const list = companies.filter(c => (typeF === 'all' || c.type === typeF) && c.name.toLowerCase().includes(q.toLowerCase())).sort((a, b) => a.name.localeCompare(b.name));
   const types = Array.from(new Set(companies.map(c => c.type)));
 
-  const saveRouting = () => {
+  const saveRouting = async () => {
+    if (live) {
+      await run(`/submit-case-setup/${encodeURIComponent(cid)}`, 'PATCH', { pageEnabled: draft.pageEnabled, routing: draft.routing }, 'Routing updated.');
+      return;
+    }
     setCompanies(cs => cs.map(c => (c.id === cid ? draft : c)));
     toast.success('Saved (preview)', { description: 'Routing updated.' });
   };
+
+  if (!company) return <div><PageHeader title="Submit case setup" description="Choose which law firms can submit cases, which practices they reach, and what the submit form asks." /><EmptyState icon={Building2} title="No companies yet" description="Invite a company first, then set up its Submit case page here." /></div>;
 
   return (
     <div>
@@ -114,7 +125,7 @@ export function SubmitCaseSetup() {
                   <div>
                     <Label>Allowed practices</Label>
                     <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                      {PRACTICES.map(p => {
+                      {PRACTICES_.map(p => {
                         const on = draft.routing.allowed.includes(p.id);
                         return (
                           <label key={p.id} className={cn('flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-sm', on && 'border-secondary-300 bg-secondary-50/60')}>
@@ -136,7 +147,7 @@ export function SubmitCaseSetup() {
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__none">None</SelectItem>
-                          {draft.routing.allowed.map(id => <SelectItem key={id} value={id}>{PRACTICES.find(p => p.id === id)?.name}</SelectItem>)}
+                          {draft.routing.allowed.map(id => <SelectItem key={id} value={id}>{PRACTICES_.find(p => p.id === id)?.name ?? id}</SelectItem>)}
                         </SelectContent>
                       </Select>
                     </div>
@@ -147,7 +158,7 @@ export function SubmitCaseSetup() {
                 </div>
                 <Notice tone="info">
                   {draft.routing.enabled
-                    ? draft.routing.userSelectable ? `Users pick from ${draft.routing.allowed.length} practice${draft.routing.allowed.length === 1 ? '' : 's'}${draft.routing.defaultClientId ? `, starting on ${PRACTICES.find(p => p.id === draft.routing.defaultClientId)?.name}` : ''}.` : `Every case goes to ${PRACTICES.find(p => p.id === draft.routing.defaultClientId)?.name || 'the first allowed practice'}.`
+                    ? draft.routing.userSelectable ? `Users pick from ${draft.routing.allowed.length} practice${draft.routing.allowed.length === 1 ? '' : 's'}${draft.routing.defaultClientId ? `, starting on ${PRACTICES_.find(p => p.id === draft.routing.defaultClientId)?.name}` : ''}.` : `Every case goes to ${PRACTICES_.find(p => p.id === draft.routing.defaultClientId)?.name || 'the first allowed practice'}.`
                     : 'Without custom routing, cases go to the practices this company is linked to.'}
                 </Notice>
                 <div className="flex justify-end gap-2 border-t pt-4">
@@ -158,7 +169,7 @@ export function SubmitCaseSetup() {
             </TabsContent>
 
             <TabsContent value="form">
-              <FormBuilder key={cid} company={company} />
+              <FormBuilder key={cid} company={company} live={live} />
             </TabsContent>
           </Tabs>
         </div>
@@ -176,16 +187,29 @@ function ToggleRow({ title, text, checked, onChange }: { title: string; text: st
   );
 }
 
-function FormBuilder({ company }: { company: Company }) {
+function FormBuilder({ company, live }: { company: Company; live?: LiveSubmitCase }) {
+  const run = useLiveAction();
+  const PRACTICES_ = live?.practices ?? PRACTICES;
   const practices = company.routing.enabled ? company.routing.allowed : company.practices;
   const [pid, setPid] = React.useState(practices[0] || '');
-  const [enabled, setEnabled] = React.useState(true);
-  const [template, setTemplate] = React.useState('{patientName} - {dateOfInjury}');
-  const [fields, setFields] = React.useState<SubmitField[]>(() => submitFieldsFor(company.id));
-  const [savedSnap, setSavedSnap] = React.useState(() => JSON.stringify({ enabled: true, template: '{patientName} - {dateOfInjury}', fields: submitFieldsFor(company.id) }));
+  const liveForm = live?.forms[company.id]?.[pid];
+  const [enabled, setEnabled] = React.useState(liveForm ? liveForm.enabled : true);
+  const [template, setTemplate] = React.useState(liveForm ? liveForm.template : '{patientName} - {dateOfInjury}');
+  const [fields, setFields] = React.useState<SubmitField[]>(() => (live ? (liveForm?.fields ?? []) as SubmitField[] : submitFieldsFor(company.id)));
+  const [savedSnap, setSavedSnap] = React.useState(() => (live
+    ? JSON.stringify({ enabled: liveForm ? liveForm.enabled : true, template: liveForm ? liveForm.template : '{patientName} - {dateOfInjury}', fields: liveForm?.fields ?? [] })
+    : JSON.stringify({ enabled: true, template: '{patientName} - {dateOfInjury}', fields: submitFieldsFor(company.id) })));
+  // Live: each practice has its own saved form; switching practice (or a refresh) loads it.
+  React.useEffect(() => {
+    if (!live) return;
+    const f = live.forms[company.id]?.[pid];
+    const next = { enabled: f ? f.enabled : true, template: f ? f.template : '{patientName} - {dateOfInjury}', fields: (f?.fields ?? []) as SubmitField[] };
+    setEnabled(next.enabled); setTemplate(next.template); setFields(next.fields); setSavedSnap(JSON.stringify(next));
+  }, [live, company.id, pid]);
   const [showPreview, setShowPreview] = React.useState(true);
   const tplRef = React.useRef<HTMLInputElement>(null);
-  const board = BOARDS[0];
+  const liveBoard = live?.boards[pid];
+  const board = live ? { name: liveBoard?.boardName ?? 'No case board' } : BOARDS[0];
   const dirty = JSON.stringify({ enabled, template, fields }) !== savedSnap;
   const included = fields.filter(f => f.included);
   // Drag any field (included or not) onto an included row to place it there; it becomes included.
@@ -211,7 +235,12 @@ function FormBuilder({ company }: { company: Company }) {
     setTemplate(next);
     requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(pos + key.length + 2, pos + key.length + 2); });
   };
-  const sampleName = template.replace(/\{(\w+)\}/g, (_, k) => ({ patientName: 'Elena Duarte', dateOfInjury: '11/18/2026', dateOfBirth: '04/02/1988', mrn: 'MRN-20431', referralType: 'Auto', phone: '(555) 010-2231', address: '14 Elm St', patientEmail: 'elena@example.com' } as any)[k] || `[${fields.find(f => f.columnId === k)?.title || k}]`);
+  // Live: patient fields of a submitted case, and the practice's latest submitted case as the example.
+  const patientFields = live ? live.patientFields : PATIENT_TEMPLATE_FIELDS;
+  const copyFrom = live ? live.patientFields : COPY_FROM_FIELDS.map(k => ({ key: k, label: k }));
+  const example: Record<string, string> = live ? live.examples[pid] ?? {} : { patientName: 'Elena Duarte', dateOfInjury: '11/18/2026', dateOfBirth: '04/02/1988', mrn: 'MRN-20431', referralType: 'Auto', phone: '(555) 010-2231', address: '14 Elm St', patientEmail: 'elena@example.com' };
+  const statusOptions = (f: SubmitField): string[] => ((f as any).options?.length ? (f as any).options : live ? [] : CASE_STATUSES);
+  const sampleName = template.replace(/\{(\w+)\}/g, (_, k) => example[k] || `[${patientFields.find(f => f.key === k)?.label || fields.find(f => f.columnId === k)?.title || k}]`);
 
   if (!practices.length) return <EmptyState icon={Building2} title="No practices for this company" description="Link the company to a practice or add allowed practices in Company routing first." />;
 
@@ -224,10 +253,10 @@ function FormBuilder({ company }: { company: Company }) {
               <Label>Practice</Label>
               <Select value={pid} onValueChange={setPid}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>{practices.map(id => <SelectItem key={id} value={id}>{PRACTICES.find(p => p.id === id)?.name}</SelectItem>)}</SelectContent>
+                <SelectContent>{practices.map(id => <SelectItem key={id} value={id}>{PRACTICES_.find(p => p.id === id)?.name ?? id}</SelectItem>)}</SelectContent>
               </Select>
             </div>
-            <div className="flex items-end gap-2 text-sm text-muted-foreground"><Database className="mb-2.5 h-4 w-4" /><span className="pb-2">Board: <span className="font-medium text-foreground">{board.name}</span> <span className="tabular">(5100)</span></span></div>
+            <div className="flex items-end gap-2 text-sm text-muted-foreground"><Database className="mb-2.5 h-4 w-4" /><span className="pb-2">Board: <span className="font-medium text-foreground">{board.name}</span> <span className="tabular">({live ? liveBoard?.boardId ?? '—' : '5100'})</span></span></div>
           </div>
           <div className="mt-4"><ToggleRow title="Use a custom submit form" text="Off shows the standard form for this practice." checked={enabled} onChange={setEnabled} /></div>
         </div>
@@ -242,13 +271,13 @@ function FormBuilder({ company }: { company: Company }) {
                 <PopoverTrigger asChild><Button variant="outline" className="shrink-0"><Braces className="h-4 w-4" /> Insert field</Button></PopoverTrigger>
                 <PopoverContent align="end" className="w-60 p-1">
                   <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Patient fields</p>
-                  {PATIENT_TEMPLATE_FIELDS.map(f => <button key={f.key} onClick={() => insertVar(f.key)} className="block w-full rounded px-2 py-1 text-left text-sm hover:bg-muted">{f.label}</button>)}
+                  {patientFields.map(f => <button key={f.key} onClick={() => insertVar(f.key)} className="block w-full rounded px-2 py-1 text-left text-sm hover:bg-muted">{f.label}</button>)}
                   <p className="mt-1 border-t px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground">Board columns</p>
                   {included.map(f => <button key={f.columnId} onClick={() => insertVar(f.columnId)} className="block w-full rounded px-2 py-1 text-left text-sm hover:bg-muted">{f.label || f.title}</button>)}
                 </PopoverContent>
               </Popover>
             </div>
-            <p className="mt-2 text-xs text-muted-foreground">Example: <span className="font-medium text-foreground">{sampleName}</span></p>
+            <p className="mt-2 text-xs text-muted-foreground">{live ? 'Example (latest submitted case)' : 'Example'}: <span className="font-medium text-foreground">{sampleName}</span></p>
           </div>
 
           <Notice tone="info">Autofilled fields are set for the user. Hide them from the form if users should not change them.</Notice>
@@ -305,7 +334,7 @@ function FormBuilder({ company }: { company: Company }) {
                             <Label className="text-xs">Copy from</Label>
                             <Select value={f.copyFrom || undefined} onValueChange={v => set(f.columnId, { copyFrom: v })}>
                               <SelectTrigger className="h-8"><SelectValue placeholder="Patient field" /></SelectTrigger>
-                              <SelectContent><SelectGroup><SelectLabel>Patient fields</SelectLabel>{COPY_FROM_FIELDS.map(k => <SelectItem key={k} value={k}>{k}</SelectItem>)}</SelectGroup></SelectContent>
+                              <SelectContent><SelectGroup><SelectLabel>Patient fields</SelectLabel>{copyFrom.map(c => <SelectItem key={c.key} value={c.key}>{c.label}</SelectItem>)}</SelectGroup></SelectContent>
                             </Select>
                           </>
                         )}
@@ -314,7 +343,7 @@ function FormBuilder({ company }: { company: Company }) {
                             <Label className="text-xs">Default status</Label>
                             <Select value={f.statusValue || undefined} onValueChange={v => set(f.columnId, { statusValue: v })}>
                               <SelectTrigger className="h-8"><SelectValue placeholder="Status" /></SelectTrigger>
-                              <SelectContent>{CASE_STATUSES.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent>
+                              <SelectContent>{statusOptions(f).map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent>
                             </Select>
                           </>
                         )}
@@ -333,7 +362,14 @@ function FormBuilder({ company }: { company: Company }) {
 
         <div className="flex items-center justify-end gap-2">
           <Button variant="outline" onClick={() => setShowPreview(s => !s)}><Eye className="h-4 w-4" /> {showPreview ? 'Hide preview' : 'Show preview'}</Button>
-          <Button disabled={!dirty} onClick={() => { setSavedSnap(JSON.stringify({ enabled, template, fields })); toast.success('Saved (preview)', { description: 'Form configuration saved.' }); }}><Save className="h-4 w-4" /> Save form</Button>
+          <Button disabled={!dirty} onClick={async () => {
+            if (live) {
+              const snap = JSON.stringify({ enabled, template, fields });
+              if (await run(`/submit-case-setup/${encodeURIComponent(company.id)}/forms/${encodeURIComponent(pid)}`, 'PUT', { enabled, template, fields }, 'Form configuration saved.')) setSavedSnap(snap);
+              return;
+            }
+            setSavedSnap(JSON.stringify({ enabled, template, fields })); toast.success('Saved (preview)', { description: 'Form configuration saved.' });
+          }}><Save className="h-4 w-4" /> Save form</Button>
         </div>
       </div>
 
@@ -342,23 +378,23 @@ function FormBuilder({ company }: { company: Company }) {
           <p className="mb-2 flex items-center gap-1.5 text-sm font-semibold"><Eye className="h-4 w-4 text-muted-foreground" /> What {company.name} users see</p>
           <div className="rounded-xl border bg-card p-5 shadow-surface">
             <p className="text-lg font-semibold">Submit a case</p>
-            <p className="mb-4 text-xs text-muted-foreground">to {PRACTICES.find(p => p.id === pid)?.name}</p>
+            <p className="mb-4 text-xs text-muted-foreground">to {PRACTICES_.find(p => p.id === pid)?.name}</p>
             {!enabled ? (
               <p className="rounded-lg border border-dashed p-4 text-center text-sm text-muted-foreground">Standard submit form</p>
             ) : (
               <div className="space-y-3">
                 {company.routing.enabled && company.routing.userSelectable && (
-                  <div className="space-y-1"><Label className="text-xs">Practice</Label><div className="rounded-md border px-3 py-1.5 text-sm">{PRACTICES.find(p => p.id === pid)?.name}</div></div>
+                  <div className="space-y-1"><Label className="text-xs">Practice</Label><div className="rounded-md border px-3 py-1.5 text-sm">{PRACTICES_.find(p => p.id === pid)?.name}</div></div>
                 )}
                 {included.filter(f => f.show && f.type !== 'name').map(f => (
                   <div key={f.columnId} className="space-y-1">
                     <Label className="text-xs">{f.label || f.title}{f.required && <span className="text-rose-600"> *</span>}</Label>
                     {f.autofill !== 'none' ? (
                       <div className="flex items-center gap-2 rounded-md border bg-slate-50 px-3 py-1.5 text-sm text-slate-600">
-                        <Lock className="h-3 w-3" /> {f.autofill === 'fixed' ? f.fixedValue || '(empty)' : f.autofill === 'today' ? new Date(2026, 11, 2).toLocaleDateString('en-US') : f.autofill === 'status' ? f.statusValue : `From ${f.copyFrom || 'patient'}`}
+                        <Lock className="h-3 w-3" /> {f.autofill === 'fixed' ? f.fixedValue || '(empty)' : f.autofill === 'today' ? (live ? new Date() : new Date(2026, 11, 2)).toLocaleDateString('en-US') : f.autofill === 'status' ? f.statusValue : `From ${f.copyFrom || 'patient'}`}
                       </div>
                     ) : f.type === 'status' || f.type === 'dropdown' ? (
-                      <Select><SelectTrigger className="h-9"><SelectValue placeholder="Choose…" /></SelectTrigger><SelectContent>{CASE_STATUSES.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent></Select>
+                      <Select><SelectTrigger className="h-9"><SelectValue placeholder="Choose…" /></SelectTrigger><SelectContent>{statusOptions(f).map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent></Select>
                     ) : (
                       <Input className="h-9" type={f.type === 'date' ? 'date' : f.type === 'numbers' ? 'number' : 'text'} />
                     )}

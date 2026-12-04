@@ -13,6 +13,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Section } from '@/components/layout/page-kit';
 import { SESSIONS, TRUSTED_DEVICES, PASSWORD_RULES } from '../../_mock/admin';
 import { Field, PasswordInput, PasswordChecklist, passwordOk, useConfirm, maskPhone } from './shared';
+import { useLiveAction } from '../live-api';
+import type { AccountDevice, AccountSession } from '@/lib/v2/repo/account';
 
 import { Loader } from '@/components/ui/loader';
 /** Fake async save: short spinner then toast. */
@@ -31,23 +33,35 @@ export function useFakeSave() {
 
 /* ---------------- Password change ---------------- */
 
-export function PasswordSection({ id = 'password', description }: { id?: string; description?: string }) {
+/** live: change the signed-in person's password on the AWS database (verifies the current one, ends other sessions). */
+export function PasswordSection({ id = 'password', description, live }: { id?: string; description?: string; live?: boolean }) {
   const [cur, setCur] = React.useState('');
   const [next, setNext] = React.useState('');
   const [conf, setConf] = React.useState('');
   const [errors, setErrors] = React.useState<Record<string, string>>({});
-  const [busy, save] = useFakeSave();
+  const [fakeBusy, save] = useFakeSave();
+  const [liveBusy, setLiveBusy] = React.useState(false);
+  const busy = fakeBusy || liveBusy;
+  const run = useLiveAction();
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const er: Record<string, string> = {};
     if (!cur) er.cur = 'Enter your current password.';
     if (!passwordOk(next)) er.next = 'The new password does not meet every rule below.';
     else if (next === cur) er.next = 'The new password must be different from the current one.';
     if (conf !== next) er.conf = 'The passwords do not match.';
-    if (cur && cur.length < 4) er.cur = 'The current password is not correct.';
+    if (!live && cur && cur.length < 4) er.cur = 'The current password is not correct.';
     setErrors(er);
     if (Object.keys(er).length) return;
+    if (live) {
+      setLiveBusy(true);
+      const r = await run<{ sessionsEnded: number }>('/account/password', 'POST', { current: cur, next },
+        x => `Password changed. ${x.sessionsEnded ? `${x.sessionsEnded} other session${x.sessionsEnded === 1 ? ' was' : 's were'} signed out.` : 'You had no other sessions.'}`);
+      setLiveBusy(false);
+      if (r) { setCur(''); setNext(''); setConf(''); }
+      return;
+    }
     save(() => {
       setCur('');
       setNext('');
@@ -80,7 +94,8 @@ export function PasswordSection({ id = 'password', description }: { id?: string;
 
 /* ---------------- Two-factor wizard ---------------- */
 
-export function TwoFactorWizard({ open, onOpenChange, onEnabled }: { open: boolean; onOpenChange: (o: boolean) => void; onEnabled: (phone: string) => void }) {
+/** live: no text message is sent (no SMS provider in the new UI yet); the number is saved and 2FA is marked on. */
+export function TwoFactorWizard({ open, onOpenChange, onEnabled, live }: { open: boolean; onOpenChange: (o: boolean) => void; onEnabled: (phone: string) => void | Promise<boolean | void>; live?: boolean }) {
   const [step, setStep] = React.useState<'phone' | 'verify'>('phone');
   const [phone, setPhone] = React.useState('+1 ');
   const [code, setCode] = React.useState('');
@@ -108,6 +123,11 @@ export function TwoFactorWizard({ open, onOpenChange, onEnabled }: { open: boole
       return;
     }
     setErr('');
+    if (live) {
+      setBusy(true);
+      Promise.resolve(onEnabled(normalized)).then(ok => { setBusy(false); if (ok !== false) onOpenChange(false); });
+      return;
+    }
     setBusy(true);
     setTimeout(() => {
       setBusy(false);
@@ -140,7 +160,9 @@ export function TwoFactorWizard({ open, onOpenChange, onEnabled }: { open: boole
         <DialogHeader>
           <DialogTitle>Turn on two-step verification</DialogTitle>
           <DialogDescription>
-            {step === 'phone' ? 'We will text a code to this number each time you sign in from a new device.' : `Enter the 6-digit code sent to ${maskPhone(normalized)}.`}
+            {live
+              ? 'Test database: no text message is sent from the new UI yet. The number is saved and two-step verification is marked on.'
+              : step === 'phone' ? 'We will text a code to this number each time you sign in from a new device.' : `Enter the 6-digit code sent to ${maskPhone(normalized)}.`}
           </DialogDescription>
         </DialogHeader>
         <div className="mb-1 flex gap-1.5">
@@ -195,7 +217,7 @@ export function TwoFactorWizard({ open, onOpenChange, onEnabled }: { open: boole
           {step === 'phone' ? (
             <>
               <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-              <Button onClick={sendCode} disabled={busy}>{busy && <Loader className="h-4 w-4" />} Send code</Button>
+              <Button onClick={sendCode} disabled={busy}>{busy && <Loader className="h-4 w-4" />} {live ? 'Save and turn on' : 'Send code'}</Button>
             </>
           ) : (
             <>
@@ -209,34 +231,50 @@ export function TwoFactorWizard({ open, onOpenChange, onEnabled }: { open: boole
   );
 }
 
-export function useTwoFactor(initialOn: boolean, initialPhone = '+14045550134') {
-  const [on, setOn] = React.useState(initialOn);
-  const [phone, setPhone] = React.useState(initialOn ? initialPhone : '');
+/** live = { on, phone (already masked) }: reads and writes mfa_enabled / mfa_phone on the AWS database. */
+export function useTwoFactor(initialOn: boolean, initialPhone = '+14045550134', live?: { on: boolean; phone: string }) {
+  const [on, setOn] = React.useState(live ? live.on : initialOn);
+  const [phone, setPhone] = React.useState(live ? live.phone : initialOn ? initialPhone : '');
+  React.useEffect(() => { if (live) { setOn(live.on); setPhone(live.phone); } }, [live?.on, live?.phone]); // eslint-disable-line react-hooks/exhaustive-deps
   const [wizard, setWizard] = React.useState(false);
   const [confirm, confirmNode] = useConfirm();
+  const run = useLiveAction();
   const askDisable = () =>
     confirm({
       title: 'Turn off two-step verification?',
       description: 'You will sign in with your password only. Anyone with your password could get into your account.',
       confirmLabel: 'Turn off',
       destructive: true,
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live) {
+          const r = await run('/account/mfa', 'PUT', { enabled: false }, 'Two-step verification is off');
+          if (r) { setOn(false); setPhone(''); }
+          return;
+        }
         setOn(false);
         setPhone('');
         toast.success('Two-step verification is off');
       },
     });
+  const enable = async (p: string) => {
+    if (!live) { setOn(true); setPhone(p); return; }
+    const r = await run<{ phone: string }>('/account/mfa', 'PUT', { enabled: true, phone: p }, 'Two-step verification is on');
+    if (!r) return false;
+    setOn(true);
+    setPhone(r.phone);
+    return true;
+  };
   const nodes = (
     <>
-      <TwoFactorWizard open={wizard} onOpenChange={setWizard} onEnabled={p => { setOn(true); setPhone(p); }} />
+      <TwoFactorWizard open={wizard} onOpenChange={setWizard} onEnabled={enable} live={!!live} />
       {confirmNode}
     </>
   );
   return { on, phone, openWizard: () => setWizard(true), askDisable, nodes };
 }
 
-export function TwoFactorSection({ id = 'two-factor', initialOn = true }: { id?: string; initialOn?: boolean }) {
-  const tf = useTwoFactor(initialOn);
+export function TwoFactorSection({ id = 'two-factor', initialOn = true, live }: { id?: string; initialOn?: boolean; live?: { on: boolean; phone: string } }) {
+  const tf = useTwoFactor(initialOn, undefined, live);
   return (
     <Section id={id} title="Two-step verification" description="A text-message code when you sign in from a new device.">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -246,7 +284,7 @@ export function TwoFactorSection({ id = 'two-factor', initialOn = true }: { id?:
           </span>
           <div>
             <p className="flex items-center gap-2 text-sm font-medium">SMS verification {tf.on ? <Badge variant="success">On</Badge> : <Badge variant="neutral">Off</Badge>}</p>
-            <p className="text-sm text-muted-foreground">{tf.on ? `Codes go to ${maskPhone(tf.phone)}.` : 'Add a mobile number to protect your account.'}</p>
+            <p className="text-sm text-muted-foreground">{tf.on ? (tf.phone ? `Codes go to ${maskPhone(tf.phone)}.` : 'On, but no phone number is saved.') : 'Add a mobile number to protect your account.'}</p>
           </div>
         </div>
         <div className="flex gap-2">
@@ -268,9 +306,21 @@ export function TwoFactorSection({ id = 'two-factor', initialOn = true }: { id?:
 
 /* ---------------- Trusted devices ---------------- */
 
-export function TrustedDevicesSection({ id = 'devices' }: { id?: string }) {
-  const [devices, setDevices] = React.useState(TRUSTED_DEVICES);
+export function TrustedDevicesSection({ id = 'devices', live }: { id?: string; live?: AccountDevice[] }) {
+  const [devices, setDevices] = React.useState<{ id: string; device: string; added: string; expires: string; current: boolean; expired?: boolean }[]>(live ?? TRUSTED_DEVICES);
+  React.useEffect(() => { if (live) setDevices(live); }, [live]);
   const [confirm, confirmNode] = useConfirm();
+  const run = useLiveAction();
+  const forgetAll = async () => {
+    if (live) { await run('/account/devices', 'DELETE', undefined, 'All devices forgotten'); return; }
+    setDevices([]);
+    toast.success('All devices forgotten');
+  };
+  const forget = async (d: { id: string }) => {
+    if (live) { await run(`/account/devices/${encodeURIComponent(d.id)}`, 'DELETE', undefined, 'Device forgotten'); return; }
+    setDevices(ds => ds.filter(x => x.id !== d.id));
+    toast.success('Device forgotten');
+  };
   return (
     <Section
       id={id}
@@ -278,7 +328,7 @@ export function TrustedDevicesSection({ id = 'devices' }: { id?: string }) {
       description="These devices skip the text-message code for 30 days."
       actions={
         devices.length > 0 && (
-          <Button variant="outline" size="sm" onClick={() => confirm({ title: 'Forget all trusted devices?', description: 'Every device, including this one, will need a code at the next sign-in.', confirmLabel: 'Forget all', destructive: true, onConfirm: () => { setDevices([]); toast.success('All devices forgotten'); } })}>
+          <Button variant="outline" size="sm" onClick={() => confirm({ title: 'Forget all trusted devices?', description: 'Every device, including this one, will need a code at the next sign-in.', confirmLabel: 'Forget all', destructive: true, onConfirm: () => { void forgetAll(); } })}>
             Forget all
           </Button>
         )
@@ -294,9 +344,9 @@ export function TrustedDevicesSection({ id = 'devices' }: { id?: string }) {
                 <Laptop className="h-4 w-4 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium">{d.device} {d.current && <Badge variant="brand" className="ml-1">This device</Badge>}</p>
-                  <p className="text-xs text-muted-foreground tabular">Trusted {d.added} · expires {d.expires}</p>
+                  <p className="text-xs text-muted-foreground tabular">Trusted {d.added} · {d.expired ? 'expired' : 'expires'} {d.expires}</p>
                 </div>
-                <Button variant="ghost" size="sm" onClick={() => { setDevices(ds => ds.filter(x => x.id !== d.id)); toast.success('Device forgotten'); }}>Remove</Button>
+                <Button variant="ghost" size="sm" onClick={() => void forget(d)}>Remove</Button>
               </motion.li>
             ))}
           </AnimatePresence>
@@ -309,9 +359,21 @@ export function TrustedDevicesSection({ id = 'devices' }: { id?: string }) {
 
 /* ---------------- Sessions ---------------- */
 
-export function SessionsSection({ id = 'sessions' }: { id?: string }) {
-  const [sessions, setSessions] = React.useState(SESSIONS);
+export function SessionsSection({ id = 'sessions', live }: { id?: string; live?: AccountSession[] }) {
+  const [sessions, setSessions] = React.useState<{ id: string; device: string; location: string; ip: string; lastActive: string; current: boolean; kind: string }[]>(live ?? SESSIONS);
+  React.useEffect(() => { if (live) setSessions(live); }, [live]);
   const [confirm, confirmNode] = useConfirm();
+  const run = useLiveAction();
+  const signOutOthers = async () => {
+    if (live) { await run<{ sessionsEnded: number }>('/account/sessions', 'DELETE', undefined, r => `${r.sessionsEnded} other session${r.sessionsEnded === 1 ? '' : 's'} signed out`); return; }
+    setSessions(s => s.filter(x => x.current));
+    toast.success('Other sessions signed out');
+  };
+  const signOutOne = async (sid: string) => {
+    if (live) { await run(`/account/sessions/${encodeURIComponent(sid)}`, 'DELETE', undefined, 'Session signed out'); return; }
+    setSessions(ss => ss.filter(x => x.id !== sid));
+    toast.success('Session signed out');
+  };
   const others = sessions.filter(s => !s.current);
   return (
     <Section
@@ -320,7 +382,7 @@ export function SessionsSection({ id = 'sessions' }: { id?: string }) {
       description="Portal and Chrome extension sessions. Sessions end after 15 minutes without activity."
       actions={
         others.length > 0 && (
-          <Button variant="outline" size="sm" onClick={() => confirm({ title: `Sign out ${others.length} other session${others.length === 1 ? '' : 's'}?`, description: 'The extension signs out within a minute. You stay signed in here.', confirmLabel: 'Sign out others', destructive: true, onConfirm: () => { setSessions(s => s.filter(x => x.current)); toast.success('Other sessions signed out'); } })}>
+          <Button variant="outline" size="sm" onClick={() => confirm({ title: `Sign out ${others.length} other session${others.length === 1 ? '' : 's'}?`, description: 'The extension signs out within a minute. You stay signed in here.', confirmLabel: 'Sign out others', destructive: true, onConfirm: () => { void signOutOthers(); } })}>
             <LogOut className="h-4 w-4" /> Sign out all others
           </Button>
         )
@@ -338,7 +400,7 @@ export function SessionsSection({ id = 'sessions' }: { id?: string }) {
                 <p className="text-xs text-muted-foreground tabular">{s.location} · {s.ip} · {s.lastActive}</p>
               </div>
               {!s.current && (
-                <Button variant="ghost" size="sm" onClick={() => { setSessions(ss => ss.filter(x => x.id !== s.id)); toast.success('Session signed out'); }}>Sign out</Button>
+                <Button variant="ghost" size="sm" onClick={() => void signOutOne(s.id)}>Sign out</Button>
               )}
             </motion.li>
           ))}
@@ -359,13 +421,24 @@ const NOTIF_ROWS = [
   { key: 'security', label: 'Security alerts', hint: 'New sign-ins, password and 2FA changes. Always on.', locked: true },
 ];
 
-export function NotificationsSection({ id = 'notifications', exclude = [] as string[] }: { id?: string; exclude?: string[] }) {
+/** live: true = save to the AWS database (extra.notificationPrefs on the person's row); livePrefs = what is saved now. */
+export function NotificationsSection({ id = 'notifications', exclude = [] as string[], live, livePrefs }: { id?: string; exclude?: string[]; live?: boolean; livePrefs?: Record<string, { email: boolean; app: boolean }> | null }) {
   const rows = NOTIF_ROWS.filter(r => !exclude.includes(r.key));
-  const [prefs, setPrefs] = React.useState<Record<string, { email: boolean; app: boolean }>>(() =>
-    Object.fromEntries(NOTIF_ROWS.map((r, i) => [r.key, { email: r.locked || i % 2 === 0, app: true }]))
-  );
+  const defaults = () => Object.fromEntries(NOTIF_ROWS.map((r, i) => [r.key, { email: !!r.locked || i % 2 === 0, app: true }])) as Record<string, { email: boolean; app: boolean }>;
+  const [prefs, setPrefs] = React.useState<Record<string, { email: boolean; app: boolean }>>(() => ({ ...defaults(), ...(livePrefs ?? {}) }));
+  React.useEffect(() => { if (live) setPrefs({ ...defaults(), ...(livePrefs ?? {}) }); }, [live, livePrefs]); // eslint-disable-line react-hooks/exhaustive-deps
   const [dirty, setDirty] = React.useState(false);
-  const [busy, save] = useFakeSave();
+  const [fakeBusy, save] = useFakeSave();
+  const [liveBusy, setLiveBusy] = React.useState(false);
+  const busy = fakeBusy || liveBusy;
+  const run = useLiveAction();
+  const onSave = async () => {
+    if (!live) { save(() => setDirty(false)); return; }
+    setLiveBusy(true);
+    const r = await run('/account/notification-prefs', 'PUT', { prefs }, 'Notification preferences saved');
+    setLiveBusy(false);
+    if (r) setDirty(false);
+  };
   const set = (k: string, ch: 'email' | 'app', v: boolean) => {
     setPrefs(p => ({ ...p, [k]: { ...p[k], [ch]: v } }));
     setDirty(true);
@@ -375,7 +448,7 @@ export function NotificationsSection({ id = 'notifications', exclude = [] as str
       id={id}
       title="Notifications"
       description="Choose what reaches you by email and in the bell menu."
-      actions={<Button size="sm" disabled={!dirty || busy} onClick={() => save(() => setDirty(false))}>{busy && <Loader className="h-4 w-4" />} Save</Button>}
+      actions={<Button size="sm" disabled={!dirty || busy} onClick={() => void onSave()}>{busy && <Loader className="h-4 w-4" />} Save</Button>}
     >
       <div className="overflow-hidden rounded-lg border">
         <table className="w-full text-sm">

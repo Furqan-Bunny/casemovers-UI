@@ -14,6 +14,9 @@ import { Avatar } from './shared';
 import { PasswordSection, SessionsSection, TrustedDevicesSection, TwoFactorSection, useFakeSave } from './account-security';
 
 import { Loader } from '@/components/ui/loader';
+import { usePerson } from '../viewer';
+import { liveFetch, useLiveAction } from '../live-api';
+import type { AccountData } from '@/lib/v2/repo/account';
 type FieldDef = { key: string; label: string; icon: React.ComponentType<{ className?: string }>; editable?: boolean };
 
 const F = {
@@ -69,17 +72,44 @@ export const PROFILE_CONFIG: Record<PreviewRole, { badge: string; badgeVariant: 
   },
 };
 
-export function ProfileView({ role }: { role: PreviewRole }) {
-  const cfg = PROFILE_CONFIG[role];
-  const person = ROLE_PERSON[role];
-  const initial = React.useMemo(() => ({ name: person.name, email: person.email, ...cfg.values }), [person, cfg]);
+/** Profile values from the signed-in person's own row (live mode). */
+function liveValues(a: AccountData): Record<string, string> {
+  const p = a.profile;
+  return {
+    name: p.name, email: p.email, phone: p.phone, location: p.location, department: p.department,
+    since: p.since ? new Date(p.since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '',
+    account: p.account, company: p.org, firm: p.org, area: p.area, bar: p.bar,
+  };
+}
+
+/** Live mode: upload the photo straight to S3 (presigned PUT), then let the server check and save it. */
+async function uploadAvatar(f: File): Promise<string | null> {
+  const { key, uploadUrl, contentType } = await liveFetch<{ key: string; uploadUrl: string; contentType: string }>('/avatars', 'POST', { contentType: f.type, size: f.size });
+  const put = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': contentType }, body: f });
+  if (!put.ok) throw new Error('The upload failed. Please try again.');
+  const r = await liveFetch<{ url: string | null }>('/avatars', 'PUT', { key });
+  return r.url;
+}
+const announceAvatar = (url: string | null) => window.dispatchEvent(new CustomEvent('cm:avatar-changed', { detail: url }));
+
+export function ProfileView({ role, live, liveAvatar }: { role: PreviewRole; live?: AccountData; liveAvatar?: string | null }) {
+  const baseCfg = PROFILE_CONFIG[role];
+  const cfg = live ? { ...baseCfg, badge: live.profile.roleLabel, readOnly: live.profile.readOnly } : baseCfg;
+  const person = usePerson(role);
+  const run = useLiveAction();
+  const initial = React.useMemo(() => (live ? liveValues(live) : { name: person.name, email: person.email, ...baseCfg.values }), [person, baseCfg, live]);
   const [values, setValues] = React.useState<Record<string, string>>(initial);
   const [draft, setDraft] = React.useState<Record<string, string>>(initial);
+  React.useEffect(() => { if (live) { setValues(initial); if (!editing) setDraft(initial); } }, [initial]); // eslint-disable-line react-hooks/exhaustive-deps
   const [editing, setEditing] = React.useState(false);
   const [nameErr, setNameErr] = React.useState('');
-  const [photo, setPhoto] = React.useState<string | null>(null);
+  const [photo, setPhoto] = React.useState<string | null>(liveAvatar ?? null);
+  React.useEffect(() => { if (live) setPhoto(liveAvatar ?? null); }, [live, liveAvatar]);
+  const [photoBusy, setPhotoBusy] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
-  const [busy, save] = useFakeSave();
+  const [fakeBusy, save] = useFakeSave();
+  const [liveBusy, setLiveBusy] = React.useState(false);
+  const busy = fakeBusy || liveBusy;
 
   const sections = React.useMemo(
     () => [
@@ -98,6 +128,16 @@ export function ProfileView({ role }: { role: PreviewRole }) {
       return;
     }
     setNameErr('');
+    if (live) {
+      const body: Record<string, string> = {};
+      cfg.fields.filter(f => f.editable).forEach(f => { body[f.key] = draft[f.key] ?? ''; });
+      setLiveBusy(true);
+      void run('/account', 'PATCH', body, 'Profile saved').then(r => {
+        setLiveBusy(false);
+        if (r) { setValues(draft); setEditing(false); }
+      });
+      return;
+    }
     save(() => {
       setValues(draft);
       setEditing(false);
@@ -122,21 +162,38 @@ export function ProfileView({ role }: { role: PreviewRole }) {
           )}
           <button
             onClick={() => fileRef.current?.click()}
-            className="absolute -bottom-1 -right-1 flex h-8 w-8 items-center justify-center rounded-full border bg-card shadow-xs hover:bg-accent"
+            disabled={photoBusy}
+            className="absolute -bottom-1 -right-1 flex h-8 w-8 items-center justify-center rounded-full border bg-card shadow-xs hover:bg-accent disabled:opacity-60"
             aria-label="Change photo"
           >
-            <Camera className="h-4 w-4" />
+            {photoBusy ? <Loader className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
           </button>
           <input
             ref={fileRef}
             type="file"
-            accept="image/png,image/jpeg"
+            accept={live ? 'image/png,image/jpeg,image/webp' : 'image/png,image/jpeg'}
             className="hidden"
-            onChange={e => {
+            onChange={async e => {
               const f = e.target.files?.[0];
+              e.target.value = '';
               if (!f) return;
               if (f.size > 2 * 1024 * 1024) {
                 toast.error('Choose an image under 2 MB');
+                return;
+              }
+              if (live) {
+                if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type)) return void toast.error('Choose a PNG, JPEG or WebP image.');
+                setPhotoBusy(true);
+                try {
+                  const url = await uploadAvatar(f);
+                  setPhoto(url);
+                  announceAvatar(url);
+                  toast.success('Profile photo updated');
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : 'The upload failed. Please try again.');
+                } finally {
+                  setPhotoBusy(false);
+                }
                 return;
               }
               setPhoto(URL.createObjectURL(f));
@@ -153,7 +210,13 @@ export function ProfileView({ role }: { role: PreviewRole }) {
           </div>
         </div>
         {photo && (
-          <Button variant="ghost" size="sm" onClick={() => setPhoto(null)}>Remove photo</Button>
+          <Button variant="ghost" size="sm" disabled={photoBusy} onClick={async () => {
+            if (!live) return setPhoto(null);
+            setPhotoBusy(true);
+            const r = await run('/avatars', 'DELETE', undefined, 'Profile photo removed');
+            setPhotoBusy(false);
+            if (r) { setPhoto(null); announceAvatar(null); }
+          }}>Remove photo</Button>
         )}
       </div>
 
@@ -204,10 +267,10 @@ export function ProfileView({ role }: { role: PreviewRole }) {
               })}
             </dl>
           </Section>
-          <PasswordSection />
-          <TwoFactorSection initialOn={role !== 'provider' && role !== 'non-provider'} />
-          <TrustedDevicesSection />
-          <SessionsSection />
+          <PasswordSection live={!!live} />
+          <TwoFactorSection initialOn={role !== 'provider' && role !== 'non-provider'} live={live ? { on: live.profile.mfaEnabled, phone: live.profile.mfaPhone } : undefined} />
+          <TrustedDevicesSection live={live?.devices} />
+          <SessionsSection live={live?.sessions} />
         </div>
       </div>
     </div>

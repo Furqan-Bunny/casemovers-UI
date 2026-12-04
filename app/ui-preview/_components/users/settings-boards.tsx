@@ -17,9 +17,9 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { EmptyState } from '@/components/layout/page-kit';
-import { SETTINGS_BOARDS, type SColumn } from '../../_mock/users';
+import type { SColumn } from '../../_mock/users';
 import {
-  NOT_EDITABLE, SEC_OP_LABEL, SUMMABLE, boardMeta, newBoard, uid,
+  NOT_EDITABLE, SEC_OP_LABEL, SUMMABLE, boardList, boardMeta, newBoard, uid,
   type BoardState, type ColCfg, type SecOp, type SecType, type Security,
 } from './settings-model';
 import { ColumnSelect, FilterRules, FormatPopover, Note, rulesSummary } from './settings-shared';
@@ -86,7 +86,7 @@ export function BoardsEditor({
 }) {
   const [pick, setPick] = React.useState('');
   const [tabs, setTabs] = React.useState<Record<string, BoardTab>>({});
-  const available = SETTINGS_BOARDS.filter(b => !boards.some(x => x.id === b.id));
+  const available = boardList().filter(b => !boards.some(x => x.id === b.id));
   const patch = (id: string, p: Partial<BoardState> | ((b: BoardState) => BoardState)) =>
     onChange(boards.map(b => (b.id === id ? (typeof p === 'function' ? p(b) : { ...b, ...p }) : b)));
 
@@ -103,7 +103,7 @@ export function BoardsEditor({
       <div className="flex flex-wrap items-end gap-2">
         <div className="min-w-[240px] flex-1 space-y-1.5">
           <Label className="text-xs text-muted-foreground">Add a board</Label>
-          {SETTINGS_BOARDS.length === 0 ? (
+          {boardList().length === 0 ? (
             <p className="text-sm text-muted-foreground">{isAdmin ? 'No boards configured for this client. Set up Monday.com boards first.' : 'No boards configured for this practice. Please contact your administrator.'}</p>
           ) : (
             <Select value={pick} onValueChange={setPick} disabled={!available.length}>

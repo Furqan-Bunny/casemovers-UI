@@ -7,12 +7,12 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { motion } from 'framer-motion';
 import {
   Search, Shield, ChevronDown, ChevronRight, PanelLeftClose, PanelLeftOpen, Bell, CheckCheck, FileText,
-  User, Settings, LogOut, Eye, Map, Check, Timer,
+  User, Settings, LogOut, Eye, Map, Check, Timer, Database, Calendar, DollarSign, Layers, FolderOpen,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -21,6 +21,53 @@ import { PageLoading } from '@/components/layout/page-loading';
 import { publishNav, readSidebarCollapsed, writeSidebarCollapsed, type NavEntry } from '@/lib/nav-registry';
 import { navFor, P, type PNavItem } from '../_mock/nav';
 import { NOTIFICATIONS, ROLE_LABELS, ROLE_PERSON, initials, type PreviewRole } from '../_mock/data';
+import { signOut, useViewer } from './viewer';
+import { liveFetch } from './live-api';
+import type { LiveNotification } from '@/lib/v2/repo/notifications';
+
+/* ---- Header notifications. Live mode: the viewer's rows of the notifications table (GET /api/preview-data/notifications). ---- */
+type BellNote = { id: string; title: string; message: string; ago: string; read: boolean };
+const agoText = (at: string | null) => {
+  if (!at) return '';
+  const ms = Date.now() - new Date(at).getTime();
+  if (ms < 3_600_000) return `${Math.max(1, Math.round(ms / 60_000))} min ago`;
+  if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)} hours ago`;
+  if (ms < 2 * 86_400_000) return 'Yesterday';
+  if (ms < 7 * 86_400_000) return `${Math.round(ms / 86_400_000)} days ago`;
+  return new Date(at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+};
+function useBellNotes(live: boolean) {
+  const [notes, setNotes] = React.useState<BellNote[]>(live ? [] : NOTIFICATIONS);
+  const [liveUnread, setLiveUnread] = React.useState(0);
+  const load = React.useCallback(async () => {
+    try {
+      const r = await liveFetch<{ items: LiveNotification[]; unread: number }>('/notifications');
+      setNotes(r.items.map(n => ({ id: n.id, title: n.title, message: n.message, ago: agoText(n.at), read: n.read })));
+      setLiveUnread(r.unread);
+    } catch { /* the bell stays as it was */ }
+  }, []);
+  React.useEffect(() => {
+    if (!live) return;
+    void load();
+    const t = setInterval(() => void load(), 60_000);
+    return () => clearInterval(t);
+  }, [live, load]);
+  const markOne = (id: string) => {
+    const was = notes.find(n => n.id === id);
+    setNotes(ns => ns.map(x => (x.id === id ? { ...x, read: true } : x)));
+    if (live && was && !was.read) {
+      setLiveUnread(u => Math.max(0, u - 1));
+      liveFetch(`/notifications/${encodeURIComponent(id)}`, 'PATCH', {}).catch(() => void load());
+    }
+  };
+  const markAll = () => {
+    setNotes(ns => ns.map(x => ({ ...x, read: true })));
+    if (live) { setLiveUnread(0); liveFetch('/notifications/read-all', 'POST', {}).catch(() => void load()); }
+  };
+  // Live: the server count also covers unread rows older than the 20 shown.
+  const unread = live ? liveUnread : notes.filter(n => !n.read).length;
+  return { notes, unread, markOne, markAll };
+}
 
 const ROLES = Object.keys(ROLE_LABELS) as PreviewRole[];
 
@@ -78,10 +125,25 @@ function isActiveHref(pathname: string, search: string, href?: string) {
   return !q || search.includes(q);
 }
 
+/* Live mode: replace the sample board links with the boards the signed-in person can open. */
+function useNav(role: PreviewRole): PNavItem[] {
+  const viewer = useViewer();
+  const items = navFor(role);
+  if (!viewer?.boards) return items;
+  const isBoard = (href?: string) => !!href && href.includes('/boards/');
+  const kept = items
+    .map(i => (i.submenu ? { ...i, submenu: i.submenu.filter(s => !isBoard(s.href)) } : i))
+    .filter(i => !isBoard(i.href) && !(i.submenu && i.submenu.length === 0));
+  const boards: PNavItem[] = viewer.boards.map(b => ({ name: b.name, href: P(role, `/boards/${b.slug}`), icon: BOARD_ICON[b.slug] ?? Database }));
+  const at = kept.findIndex(i => i.href === P(role)) + 1;
+  return [...kept.slice(0, at), ...boards, ...kept.slice(at)];
+}
+const BOARD_ICON: Record<string, PNavItem['icon']> = { patients: Database, appointments: Calendar, billing: DollarSign, 'funding-batches': Layers, 'records-requests': FolderOpen };
+
 function PreviewSidebar({ role }: { role: PreviewRole }) {
   const pathname = usePathname() || '';
   const search = useSearchParams()?.toString() || '';
-  const items = navFor(role);
+  const items = useNav(role);
   const [collapsed, setCollapsedState] = React.useState(false);
   const [open, setOpen] = React.useState<Record<string, boolean>>({});
   React.useEffect(() => setCollapsedState(readSidebarCollapsed()), []);
@@ -226,16 +288,74 @@ function PreviewSidebar({ role }: { role: PreviewRole }) {
   );
 }
 
+/* ---------- Header avatar photo + read-only preview banner (live mode only) ---------- */
+
+/** The signed-in person's profile photo: a short-lived presigned URL from /api/preview-data/avatars. */
+function useLiveAvatar(live: boolean) {
+  const [url, setUrl] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    if (!live) return;
+    let off = false;
+    fetch('/api/preview-data/avatars', { credentials: 'same-origin' })
+      .then(r => (r.ok ? r.json() : { url: null }))
+      .then(d => { if (!off) setUrl(d?.url ?? null); })
+      .catch(() => {});
+    const onChange = (e: Event) => setUrl((e as CustomEvent<string | null>).detail ?? null);
+    window.addEventListener('cm:avatar-changed', onChange);
+    return () => { off = true; window.removeEventListener('cm:avatar-changed', onChange); };
+  }, [live]);
+  return url;
+}
+
+interface PreviewStatus { preview: boolean; name?: string; email?: string; by?: string | null; expiresAt?: string | null; adminSession?: boolean }
+
+/** "Read-only preview of <name>" bar for admin live previews, with Exit preview. Checks again every 2 minutes. */
+function PreviewBanner({ live }: { live: boolean }) {
+  const [st, setSt] = React.useState<PreviewStatus | null>(null);
+  const [leaving, setLeaving] = React.useState(false);
+  React.useEffect(() => {
+    if (!live) return;
+    let off = false;
+    const load = () => fetch('/api/preview-data/preview/status', { credentials: 'same-origin' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (!off) setSt(d); })
+      .catch(() => {});
+    load();
+    const t = window.setInterval(load, 120_000);
+    return () => { off = true; window.clearInterval(t); };
+  }, [live]);
+  if (!st?.preview) return null;
+  const exit = async () => {
+    setLeaving(true);
+    const r = await fetch('/api/preview-data/preview/exit', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      .then(x => x.json()).catch(() => null);
+    window.location.assign(r?.redirect || '/ui-preview/auth/signin');
+  };
+  const until = st.expiresAt ? new Date(st.expiresAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : null;
+  return (
+    <div role="status" className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-100 px-6 py-2 text-sm text-amber-950">
+      <span className="flex items-center gap-2">
+        <Eye className="h-4 w-4 shrink-0" />
+        <span><span className="font-semibold">Read-only preview of {st.name}</span>{st.email ? ` (${st.email})` : ''}. Changes are blocked.{st.by ? ` Started by ${st.by}.` : ''}{until ? ` Ends at ${until}.` : ''}</span>
+      </span>
+      <Button size="sm" variant="outline" className="border-amber-400 bg-white hover:bg-amber-50" onClick={exit} disabled={leaving}>
+        <LogOut className="h-3.5 w-3.5" /> {leaving ? 'Leaving…' : 'Exit preview'}
+      </Button>
+    </div>
+  );
+}
+
 function PreviewHeader({ role }: { role: PreviewRole }) {
   const simLoad = useSimLoad();
   const pathname = usePathname() || '';
   const router = useRouter();
-  const person = ROLE_PERSON[role];
-  const [notes, setNotes] = React.useState(NOTIFICATIONS);
-  const unread = notes.filter(n => !n.read).length;
+  const viewer = useViewer();
+  const person = viewer ? { name: viewer.name, email: viewer.email } : ROLE_PERSON[role];
+  const { notes, unread, markOne, markAll } = useBellNotes(!!viewer);
+  const avatarUrl = useLiveAvatar(!!viewer);
 
   // Title from the nav (or the URL).
-  const items = navFor(role);
+  const items = useNav(role);
   let title = 'Dashboard';
   let trail: string | undefined;
   const flat: { name: string; href?: string; group?: string }[] = items.flatMap(i =>
@@ -282,7 +402,12 @@ function PreviewHeader({ role }: { role: PreviewRole }) {
           </div>
 
           <div className="flex items-center gap-1.5">
-            {/* Preview-only: switch the role you are looking as */}
+            {/* Preview-only: switch the role you are looking as (hidden when signed in for real) */}
+            {viewer ? (
+              <Badge variant="outline" className="hidden border-dashed border-secondary-400 bg-secondary-50 text-secondary-800 lg:inline-flex" title="Reading and writing the AWS test database">
+                Test database
+              </Badge>
+            ) : (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" size="sm" className="border-dashed border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100">
@@ -310,6 +435,7 @@ function PreviewHeader({ role }: { role: PreviewRole }) {
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+            )}
 
             <button
               onClick={() => window.dispatchEvent(new CustomEvent('cm:open-command-palette'))}
@@ -333,15 +459,16 @@ function PreviewHeader({ role }: { role: PreviewRole }) {
                 <div className="flex items-center justify-between px-4 py-3">
                   <p className="text-sm font-semibold">Notifications</p>
                   {unread > 0 && (
-                    <button className="flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline" onClick={e => { e.preventDefault(); setNotes(n => n.map(x => ({ ...x, read: true }))); }}>
+                    <button className="flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline" onClick={e => { e.preventDefault(); markAll(); }}>
                       <CheckCheck className="h-3.5 w-3.5" /> Mark all as read
                     </button>
                   )}
                 </div>
                 <DropdownMenuSeparator className="m-0" />
-                <div className="p-1">
+                <div className="max-h-96 overflow-y-auto p-1">
+                  {notes.length === 0 && <p className="px-3 py-6 text-center text-sm text-muted-foreground">You have no notifications.</p>}
                   {notes.map(n => (
-                    <DropdownMenuItem key={n.id} className="items-start rounded-md p-3" onClick={() => setNotes(ns => ns.map(x => (x.id === n.id ? { ...x, read: true } : x)))}>
+                    <DropdownMenuItem key={n.id} className="items-start rounded-md p-3" onClick={() => markOne(n.id)}>
                       <div className="flex w-full items-start gap-3">
                         <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-blue-50">
                           <FileText className="h-4 w-4 text-blue-600" />
@@ -363,6 +490,7 @@ function PreviewHeader({ role }: { role: PreviewRole }) {
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" className="flex h-11 items-center gap-2.5 rounded-xl px-2">
                   <Avatar className="h-8 w-8 shadow-xs ring-2 ring-white">
+                    {avatarUrl && <AvatarImage src={avatarUrl} alt="" className="object-cover" />}
                     <AvatarFallback className="bg-gradient-to-br from-secondary-500 to-primary-500 text-[12px] font-semibold text-white">{initials(person.name)}</AvatarFallback>
                   </Avatar>
                   <div className="hidden text-left sm:block">
@@ -380,12 +508,17 @@ function PreviewHeader({ role }: { role: PreviewRole }) {
                 <DropdownMenuItem asChild><Link href={P(role, '/profile')}><User className="h-4 w-4" /> Profile</Link></DropdownMenuItem>
                 <DropdownMenuItem asChild><Link href={P(role, '/settings')}><Settings className="h-4 w-4" /> Settings</Link></DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem asChild><Link href="/ui-preview/auth/signin"><LogOut className="h-4 w-4" /> Sign Out</Link></DropdownMenuItem>
+                {viewer ? (
+                  <DropdownMenuItem onSelect={() => { void signOut(); }}><LogOut className="h-4 w-4" /> Sign Out</DropdownMenuItem>
+                ) : (
+                  <DropdownMenuItem asChild><Link href="/ui-preview/auth/signin"><LogOut className="h-4 w-4" /> Sign Out</Link></DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
         </div>
       </header>
+      <PreviewBanner live={!!viewer} />
     </>
   );
 }

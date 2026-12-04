@@ -8,7 +8,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { toast } from 'sonner';
 import {
   Building2, Users, UserRound, Link2, Plus, MoreHorizontal, Settings2, ShieldCheck, ShieldOff, Power, PowerOff, Download, CheckCircle2,
-  Clock, CircleSlash, ChevronDown, Check, ChevronLeft, ChevronRight, Mail, Phone, MapPin, Globe, Activity, Info, X, ExternalLink, Puzzle,
+  Clock, CircleSlash, ChevronDown, Check, ChevronLeft, ChevronRight, Mail, Phone, MapPin, Globe, Activity, Info, X, ExternalLink, Puzzle, Eye, Lock, LockOpen,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -31,6 +31,9 @@ import { CLIENTS, EMR_OPTIONS, OAUTH_APPS, SPECIALTIES, type ClientStatus, type 
 import { LOGS, USERS, fmtDate, fmtDateTime, initials } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { CredentialsDialog, Field, InfoRow, StatusBadge, downloadCsv, tempPassword, useConfirm } from './shared';
+import { liveFetch, useLiveAction } from '../live-api';
+import { openLivePreview } from '../users/live-preview';
+import type { ClientDrawerData, LiveClient } from '@/lib/v2/repo/clients-types';
 
 const STATUS_OPTIONS: ClientStatus[] = ['Active', 'Inactive', 'Pending setup', 'Invited'];
 
@@ -51,9 +54,18 @@ function MondayChip({ c }: { c: PreviewClient }) {
   );
 }
 
-export function ClientsPage() {
+/** Live rows carry the practice sign-in lock (lib/v2/repo/clients.ts LiveClientRow). */
+const lockedOf = (c: PreviewClient) => c as PreviewClient & { locked?: boolean; lockedBy?: string | null; lockReason?: string | null };
+
+export function ClientsPage({ live }: { live?: { clients: LiveClient[] } }) {
   const router = useRouter();
-  const [clients, setClients] = React.useState<PreviewClient[]>(CLIENTS);
+  const [clients, setClients] = React.useState<PreviewClient[]>(live?.clients ?? CLIENTS);
+  const run = useLiveAction();
+  React.useEffect(() => {
+    if (!live) return;
+    setClients(live.clients);
+    setDetail(d => (d ? live.clients.find(c => c.id === d.id) ?? null : d));
+  }, [live]);
   const [statFilter, setStatFilter] = React.useState<'all' | 'active' | 'monday'>('all');
   const [addOpen, setAddOpen] = React.useState(false);
   const [detail, setDetail] = React.useState<PreviewClient | null>(null);
@@ -83,14 +95,24 @@ export function ClientsPage() {
           <p className="flex items-start gap-1.5 text-xs"><Info className="mt-0.5 h-3.5 w-3.5" /> The account can be reactivated later. All data is kept.</p>
         </>
       ),
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (live) {
+          const r = await run('/clients/status', 'POST', { ids: list.map(c => c.id), active: false }, list.length === 1 ? `${list[0].name} deactivated. Their sessions were signed out.` : `${list.length} clients deactivated`);
+          if (r) clear?.();
+          return;
+        }
         update(list.map(c => c.id), { status: 'Inactive' });
         clear?.();
         toast.success(list.length === 1 ? `${list[0].name} deactivated. Notification email sent.` : `${list.length} clients deactivated`);
       },
     });
 
-  const reactivate = (list: PreviewClient[], clear?: () => void) => {
+  const reactivate = async (list: PreviewClient[], clear?: () => void) => {
+    if (live) {
+      const r = await run('/clients/status', 'POST', { ids: list.map(c => c.id), active: true }, list.length === 1 ? `${list[0].name} reactivated` : `${list.length} clients reactivated`);
+      if (r) clear?.();
+      return;
+    }
     update(list.map(c => c.id), { status: 'Active' });
     clear?.();
     toast.success(list.length === 1 ? `${list[0].name} reactivated. Notification email sent.` : `${list.length} clients reactivated`);
@@ -132,7 +154,15 @@ export function ClientsPage() {
         ),
       },
       { accessorKey: 'monday', header: 'Monday.com', cell: ({ row }) => <MondayChip c={row.original} /> },
-      { accessorKey: 'status', header: 'Status', cell: ({ getValue }) => <StatusBadge value={getValue()} /> },
+      {
+        accessorKey: 'status', header: 'Status',
+        cell: ({ row }) => (
+          <span className="flex flex-wrap items-center gap-1">
+            <StatusBadge value={row.original.status} />
+            {lockedOf(row.original).locked && <span title={lockedOf(row.original).lockReason || `Sign-in locked by ${lockedOf(row.original).lockedBy || 'an administrator'}`}><StatusBadge value="Locked" /></span>}
+          </span>
+        ),
+      },
       {
         id: 'mfa',
         accessorFn: r => (r.mfaEnabled ? 'Enabled' : 'Disabled'),
@@ -165,7 +195,11 @@ export function ClientsPage() {
                     <DropdownMenuItem onClick={() => setMfaFor(c)}><ShieldCheck className="h-4 w-4" /> {c.mfaEnabled ? 'Manage 2FA' : 'Enable 2FA'}</DropdownMenuItem>
                   )}
                   <DropdownMenuItem onClick={() => router.push(P('admin', `/logs?practice=${c.id}`))}><Activity className="h-4 w-4" /> View activity</DropdownMenuItem>
+                  {live && c.status === 'Active' && !lockedOf(c).locked && <DropdownMenuItem onClick={() => void openLivePreview('practice', c.id, c.name)}><Eye className="h-4 w-4" /> Live preview</DropdownMenuItem>}
                   <DropdownMenuSeparator />
+                  {live && (lockedOf(c).locked
+                    ? <DropdownMenuItem onClick={() => void run(`/users/${encodeURIComponent(c.id)}/lock`, 'POST', { type: 'practice', lock: false }, `${c.name} can sign in again`)}><LockOpen className="h-4 w-4" /> Unlock practice sign-in</DropdownMenuItem>
+                    : <DropdownMenuItem onClick={() => confirm({ title: `Lock sign-in for ${c.name}?`, confirmLabel: 'Lock', destructive: true, description: <><p>The practice account ({c.email}) is signed out now and cannot sign in until unlocked.</p><p>Their staff accounts are not affected. To block everyone, deactivate the client instead.</p></>, onConfirm: () => void run(`/users/${encodeURIComponent(c.id)}/lock`, 'POST', { type: 'practice', lock: true }, `Sign-in locked for ${c.name}`) })}><Lock className="h-4 w-4" /> Lock practice sign-in</DropdownMenuItem>)}
                   {c.status === 'Inactive' ? (
                     <DropdownMenuItem onClick={() => reactivate([c])}><Power className="h-4 w-4" /> Reactivate client</DropdownMenuItem>
                   ) : (
@@ -249,6 +283,11 @@ export function ClientsPage() {
       <AddClientDialog
         open={addOpen}
         onOpenChange={setAddOpen}
+        onLiveCreate={live ? async body => {
+          const r = await run<{ id: string; email: string; password: string }>('/clients', 'POST', body, 'Client created. Share the sign-in details below.');
+          if (r) setCreds({ email: r.email, password: r.password });
+          return !!r;
+        } : undefined}
         onCreate={c => {
           setClients(cs => [c, ...cs]);
           toast.success('Client invitation sent');
@@ -257,6 +296,7 @@ export function ClientsPage() {
       />
       <CredentialsDialog creds={creds} onClose={() => setCreds(null)} title="Client created" />
       <ClientDrawer
+        live={!!live}
         client={detail}
         onClose={() => setDetail(null)}
         onManage2fa={c => setMfaFor(c)}
@@ -266,7 +306,11 @@ export function ClientsPage() {
       <TwoFactorDialog
         client={mfaFor}
         onClose={() => setMfaFor(null)}
-        onSave={(c, phone) => {
+        onSave={async (c, phone) => {
+          if (live) {
+            await run(`/clients/${encodeURIComponent(c.id)}/mfa`, 'PUT', { phone }, phone ? `2FA is on for ${c.name}. They will get an SMS code at their next sign-in.` : `2FA turned off for ${c.name}`);
+            return;
+          }
           update([c.id], { mfaEnabled: !!phone, mfaPhone: phone || c.mfaPhone });
           toast.success(phone ? `2FA is on for ${c.name}. They will get an SMS code at their next sign-in.` : `2FA turned off for ${c.name}`);
         }}
@@ -280,7 +324,7 @@ export function ClientsPage() {
 
 const STEPS = ['Practice', 'Contact', 'Systems', 'Review'];
 
-function AddClientDialog({ open, onOpenChange, onCreate }: { open: boolean; onOpenChange: (o: boolean) => void; onCreate: (c: PreviewClient) => void }) {
+function AddClientDialog({ open, onOpenChange, onCreate, onLiveCreate }: { open: boolean; onOpenChange: (o: boolean) => void; onCreate: (c: PreviewClient) => void; onLiveCreate?: (body: Record<string, unknown>) => Promise<boolean> }) {
   const blank = { name: '', type: 'Medical practice', otherType: '', email: '', phone: '', website: '', address: '', emr: '', specialties: [] as string[] };
   const [f, setF] = React.useState(blank);
   const [step, setStep] = React.useState(0);
@@ -313,8 +357,14 @@ function AddClientDialog({ open, onOpenChange, onCreate }: { open: boolean; onOp
   };
 
   const next = () => validate(step) && setStep(s => Math.min(3, s + 1));
-  const submit = () => {
+  const submit = async () => {
     setBusy(true);
+    if (onLiveCreate) {
+      const ok = await onLiveCreate({ name: f.name.trim(), type: f.type === 'Other' ? f.otherType.trim() : f.type, email: f.email.trim().toLowerCase(), phone: f.phone, website: f.website, address: f.address, emr: f.emr, specialties: f.specialties });
+      setBusy(false);
+      if (ok) onOpenChange(false);
+      return;
+    }
     setTimeout(() => {
       setBusy(false);
       onOpenChange(false);
@@ -528,11 +578,19 @@ function TwoFactorDialog({ client, onClose, onSave }: { client: PreviewClient | 
 
 /* ================= Client drawer ================= */
 
-function ClientDrawer({ client, onClose, onManage2fa, onDeactivate, onReactivate }: { client: PreviewClient | null; onClose: () => void; onManage2fa: (c: PreviewClient) => void; onDeactivate: (c: PreviewClient) => void; onReactivate: (c: PreviewClient) => void }) {
+function ClientDrawer({ live, client, onClose, onManage2fa, onDeactivate, onReactivate }: { live?: boolean; client: PreviewClient | null; onClose: () => void; onManage2fa: (c: PreviewClient) => void; onDeactivate: (c: PreviewClient) => void; onReactivate: (c: PreviewClient) => void }) {
   const c = client;
-  const users = React.useMemo(() => (c ? USERS.filter(u => u.practiceId === c.id) : []), [c]);
-  const logs = React.useMemo(() => (c ? LOGS.filter(l => l.practice === c.name).slice(0, 25) : []), [c]);
-  const apps = c ? OAUTH_APPS[c.id] || [] : [];
+  const [liveData, setLiveData] = React.useState<ClientDrawerData | null>(null);
+  React.useEffect(() => {
+    if (!live || !c) return;
+    let stop = false;
+    setLiveData(null);
+    liveFetch<ClientDrawerData>(`/clients/${encodeURIComponent(c.id)}/drawer`).then(d => { if (!stop) setLiveData(d); }).catch(e => toast.error(e instanceof Error ? e.message : 'Could not load this practice.'));
+    return () => { stop = true; };
+  }, [live, c]);
+  const users = React.useMemo(() => (live ? liveData?.users ?? [] : c ? USERS.filter(u => u.practiceId === c.id) : []), [c, live, liveData]);
+  const logs = React.useMemo(() => (live ? liveData?.logs ?? [] : c ? LOGS.filter(l => l.practice === c.name).slice(0, 25) : []), [c, live, liveData]);
+  const apps = live ? { length: liveData?.oauthApps ?? (c as LiveClient | null)?.oauthApps ?? 0 } : c ? OAUTH_APPS[c.id] || [] : [];
   const [userQ, setUserQ] = React.useState('');
   const filteredUsers = users.filter(u => `${u.name} ${u.email}`.toLowerCase().includes(userQ.toLowerCase()));
 
@@ -576,7 +634,7 @@ function ClientDrawer({ client, onClose, onManage2fa, onDeactivate, onReactivate
                   <InfoRow label="Status"><StatusBadge value={c.status} /></InfoRow>
                   <InfoRow label="Email"><span className="inline-flex items-center gap-1.5"><Mail className="h-3.5 w-3.5 text-muted-foreground" />{c.email}</span></InfoRow>
                   <InfoRow label="Phone"><span className="inline-flex items-center gap-1.5"><Phone className="h-3.5 w-3.5 text-muted-foreground" />{c.phone}</span></InfoRow>
-                  <InfoRow label="Website"><a className="inline-flex items-center gap-1.5 text-blue-700 hover:underline" href={c.website} target="_blank" rel="noreferrer"><Globe className="h-3.5 w-3.5" />{c.website.replace('https://', '')}</a></InfoRow>
+                  <InfoRow label="Website">{c.website ? <a className="inline-flex items-center gap-1.5 text-blue-700 hover:underline" href={c.website} target="_blank" rel="noreferrer"><Globe className="h-3.5 w-3.5" />{c.website.replace('https://', '')}</a> : '—'}</InfoRow>
                   <InfoRow label="Address"><span className="inline-flex items-center gap-1.5"><MapPin className="h-3.5 w-3.5 text-muted-foreground" />{c.address}</span></InfoRow>
                   <InfoRow label="EMR">{c.emr}</InfoRow>
                   <InfoRow label="Specialties">{c.specialties.join(', ')}</InfoRow>

@@ -24,34 +24,18 @@ import { CLIENTS, EMR_OPTIONS, EXT_COMPANIES, MONDAY_BOARDS, type MBoard } from 
 import { fmtDate, fmtDateTime, initials } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { BackLink, Field, StatusBadge, useConfirm } from './shared';
+import { useRouter } from 'next/navigation';
+import { useLiveAction } from '../live-api';
+import type { BoardCfg, ClientSettingsData, ClientSettingsForm } from '@/lib/v2/repo/clients-types';
 
 import { Loader } from '@/components/ui/loader';
-interface BoardCfg {
-  boardId: string;
-  enabled: boolean;
-  primary: boolean;
-  sidebar: boolean;
-  visible: string[];
-  editable: string[];
-  searchable: string[];
-  filterType: 'none' | 'email';
-  filterColumn: string;
-  cascadeFrom: string;
-  cascadeVia: string;
-}
+type Settings = ClientSettingsForm;
 
-interface Settings {
-  details: { name: string; email: string; phone: string; website: string; address: string; emr: string };
-  mode: 'default' | 'custom';
-  boards: BoardCfg[];
-  updates: { enabled: boolean; mode: 'all' | 'tagged'; tags: string[] };
-  timeline: { enabled: boolean; milestone: boolean; notes: boolean; boards: string[] };
-  features: { submitCase: boolean; extension: boolean; exportEnabled: boolean; require2fa: boolean; patientPage: boolean };
-  intake: { sms: boolean; template: string; reminder: boolean; reminderHours: string };
-  submit: { companies: string[]; defaultBoard: string };
-}
+const findBoard = (list: MBoard[], id: string): MBoard => list.find(b => b.id === id) ?? { id, name: `Board ${id}`, workspace: '', items: 0, columns: [] };
+/** Boards the editor can pick from: the mock catalog, or the practice's own boards in live mode. */
+const BoardsCtx = React.createContext<MBoard[]>(MONDAY_BOARDS);
+const useBoardOf = () => { const list = React.useContext(BoardsCtx); return (id: string) => findBoard(list, id); };
 
-const boardOf = (id: string) => MONDAY_BOARDS.find(b => b.id === id)!;
 
 function makeBoardCfg(b: MBoard, primary = false): BoardCfg {
   const cols = b.columns.map(c => c.id);
@@ -93,9 +77,13 @@ function initialSettings(clientId: string): Settings {
   };
 }
 
-export function ClientSettings({ clientId }: { clientId: string }) {
-  const client = CLIENTS.find(c => c.id === clientId)!;
-  const [saved, setSaved] = React.useState<Settings>(() => initialSettings(clientId));
+export function ClientSettings({ clientId, live }: { clientId: string; live?: ClientSettingsData }) {
+  const client = live?.client ?? CLIENTS.find(c => c.id === clientId)!;
+  const boardList = live?.boards ?? MONDAY_BOARDS;
+  const boardOf = (id: string) => findBoard(boardList, id);
+  const router = useRouter();
+  const run = useLiveAction();
+  const [saved, setSaved] = React.useState<Settings>(() => live?.settings ?? initialSettings(clientId));
   const [s, setS] = React.useState<Settings>(saved);
   const [selected, setSelected] = React.useState<string>(saved.boards[0]?.boardId || '');
   const [addPick, setAddPick] = React.useState('');
@@ -103,6 +91,12 @@ export function ClientSettings({ clientId }: { clientId: string }) {
   const [saving, setSaving] = React.useState(false);
   const [confirm, confirmNode] = useConfirm();
   const dirty = JSON.stringify(s) !== JSON.stringify(saved);
+  React.useEffect(() => {
+    if (!live) return;
+    setSaved(live.settings);
+    setS(live.settings);
+    setSelected(cur => (live.settings.boards.some(b => b.boardId === cur) ? cur : live.settings.boards[0]?.boardId || ''));
+  }, [live]);
 
   React.useEffect(() => {
     if (!dirty) return;
@@ -127,7 +121,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
       return { ...x, boards: arr };
     });
 
-  const available = client.monday === 'Connected' ? MONDAY_BOARDS.filter(b => !s.boards.some(c => c.boardId === b.id)) : [];
+  const available = live || client.monday === 'Connected' ? boardList.filter(b => !s.boards.some(c => c.boardId === b.id)) : [];
   const addBoard = () => {
     if (!addPick) return;
     if (s.boards.some(b => b.boardId === addPick)) return toast.error('This board is already added');
@@ -154,7 +148,14 @@ export function ClientSettings({ clientId }: { clientId: string }) {
       },
     });
 
-  const save = () => {
+  const save = async () => {
+    if (live) {
+      setSaving(true);
+      const r = await run(`/clients/${encodeURIComponent(client.id)}/settings`, 'PUT', s, 'Settings saved');
+      setSaving(false);
+      if (r) setSaved(s);
+      return;
+    }
     setSaving(true);
     setTimeout(() => {
       setSaving(false);
@@ -164,6 +165,12 @@ export function ClientSettings({ clientId }: { clientId: string }) {
   };
 
   const refresh = () => {
+    if (live) {
+      setRefreshing(true);
+      router.refresh();
+      setTimeout(() => { setRefreshing(false); toast.success(`${boardList.length} boards loaded from the synced copy of Monday.com`); }, 700);
+      return;
+    }
     setRefreshing(true);
     setTimeout(() => {
       setRefreshing(false);
@@ -186,6 +193,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
   const sel = s.boards.find(b => b.boardId === selected);
 
   return (
+    <BoardsCtx.Provider value={boardList}>
     <div className="pb-24">
       <BackLink href={P('admin', '/clients')}>Back to clients</BackLink>
       <PageHeader
@@ -231,7 +239,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
             id="monday"
             title="Monday.com connection"
             description="Boards come from this practice's Monday.com account."
-            actions={<Button variant="outline" size="sm" onClick={refresh} disabled={refreshing || client.monday !== 'Connected'}>{refreshing ? <Loader className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />} {refreshing ? 'Refreshing…' : 'Refresh boards'}</Button>}
+            actions={<Button variant="outline" size="sm" onClick={refresh} disabled={refreshing || (!live && client.monday !== 'Connected')}>{refreshing ? <Loader className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />} {refreshing ? 'Refreshing…' : 'Refresh boards'}</Button>}
           >
             <div className="grid gap-4 sm:grid-cols-4">
               <div className="rounded-lg border p-3">
@@ -242,7 +250,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
               </div>
               <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">Last sync</p><p className="mt-1 text-sm font-medium tabular">{client.lastSync ? fmtDateTime(client.lastSync) : '—'}</p></div>
               <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">Workspace ID</p><p className="mt-1 font-mono text-sm">{client.workspaceId || '—'}</p></div>
-              <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">API key</p><p className="mt-1 flex items-center gap-1.5 font-mono text-sm"><KeyRound className="h-3.5 w-3.5 text-muted-foreground" />{client.monday === 'Connected' ? 'eyJh…x9Qk' : 'Not saved'}</p></div>
+              <div className="rounded-lg border p-3"><p className="text-xs text-muted-foreground">API key</p><p className="mt-1 flex items-center gap-1.5 font-mono text-sm"><KeyRound className="h-3.5 w-3.5 text-muted-foreground" />{live ? (live.client.hasApiKey ? (live.client.apiKeyLast4 ? `••••${live.client.apiKeyLast4}` : 'Saved (encrypted)') : 'Not saved') : client.monday === 'Connected' ? 'eyJh…x9Qk' : 'Not saved'}</p></div>
             </div>
             <Button variant="link" className="mt-2 h-auto px-0" asChild><Link href={P('admin', `/monday?client=${client.id}`)}>Change API key, boards or OAuth apps <ExternalLink className="h-3.5 w-3.5" /></Link></Button>
           </Section>
@@ -267,7 +275,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
                   <div className="mt-5 flex flex-wrap items-end gap-2">
                     <Field label="Add a board" className="min-w-[260px] flex-1">
                       <Select value={addPick} onValueChange={setAddPick} disabled={!available.length}>
-                        <SelectTrigger><SelectValue placeholder={available.length ? 'Select a board to add…' : client.monday === 'Connected' ? 'Every board is already added' : 'Connect Monday.com first'} /></SelectTrigger>
+                        <SelectTrigger><SelectValue placeholder={available.length ? 'Select a board to add…' : live || client.monday === 'Connected' ? (boardList.length ? 'Every board is already added' : 'No boards known yet. Fetch boards on the Monday.com page') : 'Connect Monday.com first'} /></SelectTrigger>
                         <SelectContent>{available.map(b => <SelectItem key={b.id} value={b.id}>{b.name} ({b.columns.length} columns)</SelectItem>)}</SelectContent>
                       </Select>
                     </Field>
@@ -445,7 +453,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
             ) : (
               <div className="space-y-4">
                 <div className="divide-y rounded-lg border">
-                  {EXT_COMPANIES.filter(co => co.status !== 'Revoked').slice(0, 8).map(co => (
+                  {((live ? live.companies : EXT_COMPANIES.filter(co => co.status !== 'Revoked').slice(0, 8)) as { id: string; name: string; type: string; status: string }[]).map(co => (
                     <label key={co.id} className="flex cursor-pointer items-center gap-3 px-3 py-2.5 text-sm">
                       <Checkbox checked={s.submit.companies.includes(co.id)} onCheckedChange={v => patch('submit', { companies: v ? [...s.submit.companies, co.id] : s.submit.companies.filter(x => x !== co.id) })} />
                       <span className="flex-1 font-medium">{co.name}</span>
@@ -453,6 +461,7 @@ export function ClientSettings({ clientId }: { clientId: string }) {
                       <StatusBadge value={co.status} />
                     </label>
                   ))}
+                  {live && !live.companies.length && <p className="px-3 py-4 text-sm text-muted-foreground">No companies are linked to this practice yet.</p>}
                 </div>
                 <Field label="New cases go to board" className="max-w-sm">
                   <Select value={s.submit.defaultBoard} onValueChange={v => patch('submit', { defaultBoard: v })}>
@@ -480,16 +489,18 @@ export function ClientSettings({ clientId }: { clientId: string }) {
       </AnimatePresence>
       {confirmNode}
     </div>
+    </BoardsCtx.Provider>
   );
 }
 
 /* ---------------- Board editor (right pane) ---------------- */
 
 function BoardEditor({ cfg, all, onChange, onPrimary, onRemove }: { cfg: BoardCfg; all: BoardCfg[]; onChange: (v: Partial<BoardCfg>) => void; onPrimary: () => void; onRemove: () => void }) {
+  const boardOf = useBoardOf();
   const mb = boardOf(cfg.boardId);
   const [q, setQ] = React.useState('');
   const cols = mb.columns.filter(c => c.title.toLowerCase().includes(q.toLowerCase()));
-  const emailCols = mb.columns.filter(c => ['text', 'email', 'mirror'].includes(c.type));
+  const emailCols = mb.columns.filter(c => ['text', 'email', 'mirror'].includes(c.type) || c.id === cfg.filterColumn);
   const cascadeCandidates = all.filter(b => b.boardId !== cfg.boardId && b.enabled);
   const linkCols = mb.columns.filter(c => c.type === 'board_relation');
 
@@ -620,6 +631,7 @@ function BoardEditor({ cfg, all, onChange, onPrimary, onRemove }: { cfg: BoardCf
 }
 
 function SidebarPreview({ s }: { s: Settings }) {
+  const boardOf = useBoardOf();
   const shown = s.boards.filter(b => b.enabled && b.sidebar);
   return (
     <div className="mt-4 rounded-lg border bg-slate-50 p-3">

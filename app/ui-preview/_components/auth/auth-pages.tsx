@@ -61,7 +61,7 @@ function Steps({ step }: { step: number }) {
 
 /* ================= Sign in ================= */
 
-export function SignIn() {
+export function SignIn({ live = false }: { live?: boolean }) {
   const router = useRouter();
   const sp = useSearchParams();
   const [step, setStep] = React.useState<'email' | 'password' | 'mfa'>(sp.get('step') === 'mfa' ? 'mfa' : 'email');
@@ -100,6 +100,26 @@ export function SignIn() {
     e.preventDefault();
     if (lockedFor > 0) return;
     if (!password) { setError('Please enter your password.'); return; }
+    if (live) {
+      // Test database: check the password against the AWS tables and start a real session.
+      setBusy(true); setError('');
+      fetch('/api/preview-data/auth/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) })
+        .then(async r => {
+          const data = await r.json().catch(() => ({}));
+          if (r.status === 409 && data.mustChange && data.token) {
+            // Invited account: keep the one-time token out of the URL.
+            sessionStorage.setItem('cm.firstLogin', JSON.stringify({ token: data.token, name: data.name || '' }));
+            router.push('/ui-preview/auth/change-password?first=1');
+            return;
+          }
+          if (!r.ok) { setBusy(false); setError(data.error || 'Sign-in failed. Please try again.'); if (r.status === 429) setLockedFor(900); return; }
+          toast.success(`Welcome back, ${String(data.name || '').split(' ')[0] || 'there'}!`);
+          router.replace(`/ui-preview/${data.role}`);
+          router.refresh();
+        })
+        .catch(() => { setBusy(false); setError('Could not reach the server. Check your connection and try again.'); });
+      return;
+    }
     wait(() => {
       if (password.toLowerCase() === 'wrong') {
         const n = fails + 1;
@@ -128,8 +148,14 @@ export function SignIn() {
     <AuthShell
       footer={
         <p className="mb-3">
-          Preview: any password signs in; type <code className="rounded bg-muted px-1">wrong</code> to see errors, code <code className="rounded bg-muted px-1">000000</code> fails.
-          {' '}<Link href={A('/change-password')} className="text-blue-700 hover:underline">Expired password</Link>
+          {live ? (
+            <>Test database: sign in with a seeded account (see db/README.md). Two-step codes are skipped here.</>
+          ) : (
+            <>
+              Preview: any password signs in; type <code className="rounded bg-muted px-1">wrong</code> to see errors, code <code className="rounded bg-muted px-1">000000</code> fails.
+              {' '}<Link href={A('/change-password')} className="text-blue-700 hover:underline">Expired password</Link>
+            </>
+          )}
         </p>
       }
     >
@@ -162,6 +188,7 @@ export function SignIn() {
               </div>
               <div className="mt-1.5"><PasswordInput id="si-pass" value={password} onChange={setPassword} placeholder="Enter your password" autoFocus invalid={!!error} /></div>
               <label className="mt-4 flex items-center gap-2 text-sm"><Checkbox checked={remember} onCheckedChange={v => setRemember(!!v)} /> Keep me signed in on this device</label>
+              {!live && (
               <div className="mt-4">
                 <Label className="text-xs text-muted-foreground">Open the preview as</Label>
                 <Select value={role} onValueChange={v => setRole(v as PreviewRole)}>
@@ -169,6 +196,7 @@ export function SignIn() {
                   <SelectContent>{(Object.keys(ROLE_LABELS) as PreviewRole[]).map(r => <SelectItem key={r} value={r}>{ROLE_LABELS[r]}</SelectItem>)}</SelectContent>
                 </Select>
               </div>
+              )}
               <Button type="submit" className="mt-5 h-11 w-full" disabled={busy || lockedFor > 0}>
                 {busy ? <><Loader className="h-4 w-4" /> Signing in…</> : lockedFor > 0 ? <><Clock className="h-4 w-4" /> Try again in {lockedFor}s</> : 'Sign in'}
               </Button>
@@ -329,8 +357,13 @@ export function ResetPassword() {
 
 /* ================= Change password (temporary or expired) ================= */
 
-export function ChangePassword() {
+export function ChangePassword({ live = false }: { live?: boolean }) {
   const router = useRouter();
+  const [first, setFirst] = React.useState<{ token: string; name: string } | null>(null);
+  React.useEffect(() => {
+    if (!live) return;
+    try { const raw = sessionStorage.getItem('cm.firstLogin'); if (raw) setFirst(JSON.parse(raw)); } catch { /* ignore */ }
+  }, [live]);
   const [current, setCurrent] = React.useState('');
   const [pw, setPw] = React.useState('');
   const [confirm, setConfirm] = React.useState('');
@@ -346,6 +379,21 @@ export function ChangePassword() {
     if (pw === current) return setError('Choose a password you have not used before.');
     setError('');
     setBusy(true);
+    if (live) {
+      if (!first) { setBusy(false); setError('This step expired. Sign in again with your temporary password.'); return; }
+      fetch('/api/preview-data/auth/first-password', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: first.token, current, password: pw }) })
+        .then(async r => {
+          const data = await r.json().catch(() => ({}));
+          setBusy(false);
+          if (!r.ok) { setError(data.error || 'Could not change the password.'); return; }
+          sessionStorage.removeItem('cm.firstLogin');
+          setDone(true);
+          toast.success('Password set. Welcome to CaseMovers!');
+          setTimeout(() => { router.replace(`/ui-preview/${data.role}`); router.refresh(); }, 1200);
+        })
+        .catch(() => { setBusy(false); setError('Could not reach the server. Try again.'); });
+      return;
+    }
     setTimeout(() => {
       setBusy(false);
       setDone(true);
@@ -364,8 +412,17 @@ export function ChangePassword() {
       ) : (
         <form onSubmit={submit} noValidate>
           <div className="mb-6 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-inset ring-amber-600/20">
-            <p className="font-medium">Your password has expired</p>
-            <p className="mt-0.5 text-amber-800">Hi Priya, for your security passwords are changed every 90 days. Choose a new one to continue.</p>
+            {live ? (
+              <>
+                <p className="font-medium">Welcome{first?.name ? `, ${first.name.split(' ')[0]}` : ''}</p>
+                <p className="mt-0.5 text-amber-800">You signed in with a temporary password. Choose your own password to finish setting up your account.</p>
+              </>
+            ) : (
+              <>
+                <p className="font-medium">Your password has expired</p>
+                <p className="mt-0.5 text-amber-800">Hi Priya, for your security passwords are changed every 90 days. Choose a new one to continue.</p>
+              </>
+            )}
           </div>
           <AuthHeading icon={ShieldCheck} title="Set a new password" />
           {error && <ErrorNote>{error}</ErrorNote>}

@@ -1,4 +1,5 @@
-// State model for the per-user dashboard editor (design preview). Local state only.
+// State model for the per-user dashboard editor. Sample boards in mock mode; in live mode the page registers the
+// practice's real Monday boards (setBoardRegistry) and converts custom_dashboard_config with fromPortalConfig / toPortalConfig.
 
 import { SETTINGS_BOARDS, type SBoard, type SColumn } from '../../_mock/users';
 
@@ -143,7 +144,15 @@ export interface SettingsState {
 
 export const uid = (p = 'id') => `${p}-${Math.random().toString(36).slice(2, 8)}`;
 export const emptyRules = (): RuleSet => ({ logic: 'and', rules: [] });
-export const boardMeta = (id: string): SBoard => SETTINGS_BOARDS.find(b => b.id === id) || SETTINGS_BOARDS[0];
+/** Live mode: the practice's real boards. Ids are board slugs; boardId is the Monday board id saved in the config. */
+export type RegBoard = SBoard & { boardId?: string };
+let REGISTRY: RegBoard[] | null = null;
+export function setBoardRegistry(boards: RegBoard[] | null) {
+  REGISTRY = boards;
+}
+export const boardList = (): RegBoard[] => REGISTRY ?? SETTINGS_BOARDS;
+const EMPTY_BOARD: RegBoard = { id: '', name: 'Unknown board', practice: '', columns: [{ id: 'name', title: 'Name', type: 'name' }] };
+export const boardMeta = (id: string): RegBoard => boardList().find(b => b.id === id) || boardList()[0] || EMPTY_BOARD;
 export const colMeta = (boardId: string, colId: string): SColumn | undefined => boardMeta(boardId).columns.find(c => c.id === colId);
 
 export const SUMMABLE = ['numbers', 'mirror', 'formula', 'rating'];
@@ -160,7 +169,7 @@ export function newBoard(id: string, visible: string[] = [], opts: Partial<Board
     primary: false,
     label: '',
     tabGroup: [],
-    columns: order.map(cid => {
+    columns: order.filter(cid => meta.columns.some(x => x.id === cid)).map(cid => {
       const c = meta.columns.find(x => x.id === cid)!;
       const vis = visible.includes(cid);
       return { id: cid, visible: vis, editable: false, sum: false, file: false, searchable: vis && ['name', 'text', 'email'].includes(c.type), exportable: true, label: '' };
@@ -385,4 +394,167 @@ export function toSavedConfig(s: SettingsState, clean = false) {
     overviewConfig: s.overview,
     widgetsConfig: s.widgets,
   };
+}
+
+/* ---------------- Live mode: custom_dashboard_config (portal shape) <-> editor state ---------------- */
+
+type J = Record<string, any>;
+const arr = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+const SIZE_IN: Record<string, Widget['size']> = { sm: 'small', small: 'small', md: 'medium', medium: 'medium', lg: 'large', large: 'large' };
+const slugOf = (boardId: string) => boardList().find(b => b.boardId === boardId || b.id === boardId)?.id;
+const boardIdOf = (slug: string) => boardList().find(b => b.id === slug)?.boardId ?? slug;
+/** 'boardId:col' (portal) -> 'slug:col' (editor) and back. */
+const fieldIn = (f: string) => { const [b, ...c] = String(f).split(':'); return `${slugOf(b) ?? b}:${c.join(':')}`; };
+const fieldOut = (f: string) => { const [b, ...c] = String(f).split(':'); return `${boardIdOf(b)}:${c.join(':')}`; };
+const rules = (v: any): RuleSet => (v && Array.isArray(v.rules) ? { logic: v.logic === 'or' ? 'or' : 'and', rules: v.rules } : emptyRules());
+
+function boardIn(jb: J): BoardState | null {
+  const slug = slugOf(String(jb.boardId ?? '')) ?? (jb.boardSlug && boardList().some(b => b.id === jb.boardSlug) ? jb.boardSlug : null);
+  if (!slug) return null;
+  const has = (k: string, id: string) => arr(jb[k]).includes(id);
+  const nb = newBoard(slug, arr(jb.visibleColumns).filter((c: string) => boardMeta(slug).columns.some(m => m.id === c)));
+  const fc = jb.filterConfig && typeof jb.filterConfig === 'object' ? jb.filterConfig : null;
+  // Portal filterConfig is {filterType, filterColumnId, ...}; the editor's is the Security shape.
+  const security = fc?.type ? { ...nb.security, ...fc } : fc?.filterType
+    ? { ...nb.security, type: (fc.filterType === 'email' ? 'match_user_email' : fc.filterType === 'relation' ? 'match_item_via_relation' : fc.filterType === 'value' ? 'match_column_value' : 'none') as Security['type'], column: fc.filterColumnId || '', relationColumn: fc.relationColumnId || '', value: fc.filterValue || '' }
+    : nb.security;
+  return {
+    ...nb,
+    label: jb.boardLabel && jb.boardLabel !== boardMeta(slug).name ? jb.boardLabel : '',
+    sidebar: jb.showInSidebar !== false,
+    primary: !!jb.isPrimaryBoard,
+    enabled: jb.enabled !== false,
+    tabGroup: arr(jb.tabGroup).map((x: string) => slugOf(x) ?? x),
+    columns: nb.columns.map(c => ({
+      ...c,
+      editable: has('editableColumns', c.id), sum: has('sumColumns', c.id), file: has('fileColumns', c.id), searchable: has('searchableColumns', c.id),
+      exportable: !arr(jb.exportConfig?.excludedColumns).includes(c.id),
+      label: (jb.columnLabels?.[c.id] && jb.columnLabels[c.id] !== boardMeta(slug).columns.find(m => m.id === c.id)?.title ? jb.columnLabels[c.id] : '') || '',
+      format: jb.columnFormats?.[c.id],
+    })),
+    gates: jb.fileColumnGates && typeof jb.fileColumnGates === 'object' ? jb.fileColumnGates : {},
+    uploadActions: jb.fileUploadStatusActions && typeof jb.fileUploadStatusActions === 'object' ? jb.fileUploadStatusActions : {},
+    export: jb.exportConfig ? { enabled: !!jb.exportConfig.enabled, formats: arr(jb.exportConfig.formats), maxRows: jb.exportConfig.maxRows ? String(jb.exportConfig.maxRows) : '' } : nb.export,
+    security,
+    cascade: jb.cascadeFilterConfig?.from ? { from: slugOf(jb.cascadeFilterConfig.from) ?? jb.cascadeFilterConfig.from, via: jb.cascadeFilterConfig.via || '' } : jb.cascadeFilterConfig?.fromBoardSlug ? { from: jb.cascadeFilterConfig.fromBoardSlug, via: jb.cascadeFilterConfig.viaColumnId || '' } : nb.cascade,
+    display: rules(jb.displayFilter),
+  };
+}
+
+/** Saved portal config (or null) -> editor state. `copiedFrom` comes back as {id, name}. */
+export function fromPortalConfig(cfg: J | null | undefined): SettingsState {
+  const base = sampleState('default', []);
+  if (!cfg || typeof cfg !== 'object') return { ...base, overview: { enabled: false, sections: [] }, widgets: { enabled: false, items: [] } };
+  if (cfg.templateId) return { ...base, mode: 'template' };
+  const boards = arr(cfg.boards).map(boardIn).filter(Boolean) as BoardState[];
+  const u = cfg.updatesConfig || {};
+  const t = cfg.timelineConfig || {};
+  const tb = arr(t.boardsConfig);
+  const o = cfg.overviewConfig || {};
+  const w = cfg.widgetsConfig || {};
+  const linked = !!cfg.copiedFromUserId && !cfg.isIndependent;
+  return {
+    mode: !cfg.enabled ? 'default' : linked ? 'copy' : 'custom',
+    copiedFrom: cfg.copiedFromUserId ? { id: cfg.copiedFromUserId, name: cfg.copiedFromName || 'another user' } : undefined,
+    independent: !!cfg.isIndependent,
+    customName: cfg.customName || '',
+    boards,
+    updates: { enabled: u.enabled !== false, mode: u.visibilityMode === 'tagged_only' || u.mode === 'tagged' ? 'tagged' : 'all', tags: arr(u.allowedTags ?? u.tags) },
+    timeline: {
+      enabled: t.enabled !== false,
+      caseCreated: (t.showCaseCreated ?? t.caseCreated) !== false,
+      notes: (t.showNotes ?? t.notes) !== false,
+      include: t.include ?? Object.fromEntries(tb.map((x: J) => [slugOf(x.boardId) ?? x.boardSlug, x.includeInTimeline !== false])),
+      mapping: t.mapping ?? Object.fromEntries(tb.filter((x: J) => x.mapping).map((x: J) => [slugOf(x.boardId) ?? x.boardSlug, x.mapping])),
+      custom: t.custom ?? Object.fromEntries(tb.filter((x: J) => x.customFields).map((x: J) => [slugOf(x.boardId) ?? x.boardSlug, x.customFields])),
+      filters: t.filters ?? Object.fromEntries(tb.filter((x: J) => x.filter).map((x: J) => [slugOf(x.boardId) ?? x.boardSlug, rules(x.filter)])),
+    },
+    overview: {
+      enabled: o.enabled !== false && arr(o.sections).length > 0,
+      sections: arr(o.sections).sort((a: J, b: J) => (a.order ?? 0) - (b.order ?? 0)).map((x: J, i: number) => ({
+        id: x.id || `sec-${i + 1}`, title: x.title || 'Section', icon: x.icon || 'briefcase', color: x.color || 'blue', expanded: false,
+        fields: arr(x.fields ?? x.columns).map(fieldIn), labels: Object.fromEntries(Object.entries(x.labels ?? {}).map(([k, v]) => [fieldIn(k), v as string])),
+        filters: Object.fromEntries(Object.entries(x.filters ?? {}).map(([k, v]) => [fieldIn(k), rules(v)])),
+      })),
+    },
+    widgets: {
+      enabled: w.enabled !== false && arr(w.widgets ?? w.items).length > 0,
+      items: arr(w.widgets ?? w.items).sort((a: J, b: J) => (a.order ?? 0) - (b.order ?? 0)).map((x: J, i: number) => ({
+        ...newWidget(i),
+        id: x.id || uid('w'),
+        title: x.title || '',
+        type: ['count', 'list', 'pie_chart', 'line_chart'].includes(x.type) ? x.type : 'count',
+        board: x.boardSlug ?? x.board ?? '',
+        column: x.sourceColumnId ?? x.column ?? '',
+        aggregation: x.aggregation || 'count',
+        valueMode: x.valueMode || (x.aggregation === 'sum' ? 'sum' : 'count'),
+        aggColumn: x.aggregateColumnId ?? x.aggColumn ?? '',
+        format: x.format ?? (x.valueFormat === 'currency' ? { type: 'currency', symbol: '$', decimals: 0, thousands: true } : undefined),
+        drill: !!(x.drillthrough ?? x.drill),
+        display: arr(x.displayColumns ?? x.display),
+        size: SIZE_IN[x.size] || 'small',
+        slot: Number(x.placement ?? x.slot ?? 2) || 2,
+        maxItems: String(x.maxItems ?? '10'),
+        inlineEdit: !!x.inlineEdit,
+        editable: arr(x.editableColumns ?? x.editable),
+        fileCols: arr(x.fileColumns ?? x.fileCols),
+        patientLink: x.patientLinkColumnId ?? x.patientLink ?? '',
+        filters: rules(x.filters),
+        icon: x.icon || 'hash',
+        color: x.color || newWidget(i).color,
+        expanded: false,
+      })),
+    },
+  };
+}
+
+/** Editor state -> portal custom_dashboard_config (null = use the role default). */
+export function toPortalConfig(s: SettingsState, ctx: { companyDocId?: string; clientId?: string; clientName?: string } = {}): J | null {
+  if (s.mode === 'default') return null;
+  if (s.mode === 'template') return { enabled: true, templateId: 'lawFirm', companyDocId: ctx.companyDocId, boards: [] };
+  const saved = toSavedConfig(s);
+  const boards = saved.boards.map((b: J, i: number) => {
+    const slug = s.boards[i].id;
+    return {
+      ...b,
+      boardId: boardIdOf(slug),
+      boardSlug: slug,
+      boardLabel: b.boardLabel || boardMeta(slug).name,
+      tabGroup: b.tabGroup ? b.tabGroup.map(boardIdOf) : undefined,
+      cascadeFilterConfig: b.cascadeFilterConfig ? { ...b.cascadeFilterConfig, fromBoardSlug: b.cascadeFilterConfig.from } : undefined,
+      ...(ctx.clientId ? { clientId: ctx.clientId, clientName: ctx.clientName } : {}),
+    };
+  });
+  return JSON.parse(JSON.stringify({
+    enabled: true,
+    ...(s.mode === 'copy' && s.copiedFrom && !s.independent ? { copiedFromName: s.copiedFrom.name, copiedFromUserId: s.copiedFrom.id } : {}),
+    ...(s.independent ? { isIndependent: true } : {}),
+    customName: s.customName || undefined,
+    boards,
+    updatesConfig: { enabled: s.updates.enabled, visibilityMode: s.updates.mode === 'tagged' ? 'tagged_only' : 'all', allowedTags: s.updates.tags },
+    timelineConfig: {
+      enabled: s.timeline.enabled, showCaseCreated: s.timeline.caseCreated, showNotes: s.timeline.notes,
+      boardsConfig: s.boards.filter(b => s.timeline.include[b.id] !== undefined || s.timeline.mapping[b.id]).map(b => ({
+        boardId: boardIdOf(b.id), boardSlug: b.id, boardName: boardMeta(b.id).name, includeInTimeline: !!s.timeline.include[b.id],
+        mapping: s.timeline.mapping[b.id], customFields: s.timeline.custom[b.id], filter: s.timeline.filters[b.id],
+      })),
+    },
+    overviewConfig: {
+      enabled: s.overview.enabled,
+      sections: s.overview.sections.map((x, i) => ({
+        id: x.id, title: x.title, icon: x.icon, color: x.color, order: i, columns: x.fields.map(fieldOut),
+        labels: Object.fromEntries(Object.entries(x.labels).map(([k, v]) => [fieldOut(k), v])),
+        filters: Object.fromEntries(Object.entries(x.filters).map(([k, v]) => [fieldOut(k), v])),
+      })),
+    },
+    widgetsConfig: {
+      enabled: s.widgets.enabled,
+      widgets: s.widgets.items.map((w, i) => ({
+        id: w.id, title: w.title || `Widget ${i + 1}`, type: w.type, boardSlug: w.board, sourceColumnId: w.column, aggregation: w.aggregation, valueMode: w.valueMode,
+        aggregateColumnId: w.aggColumn || undefined, format: w.format, drillthrough: w.drill, displayColumns: w.display, size: w.size, placement: w.slot,
+        maxItems: Number(w.maxItems) || undefined, inlineEdit: w.inlineEdit, editableColumns: w.editable, fileColumns: w.fileCols,
+        patientLinkColumnId: w.patientLink || undefined, filters: w.filters, icon: w.icon, color: w.color, order: i,
+      })),
+    },
+  }));
 }

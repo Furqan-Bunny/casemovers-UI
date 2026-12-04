@@ -14,6 +14,30 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { PRACTICES } from '../../_mock/data';
 import { COMPANY_DIRECTORY, CONTACT_DIRECTORY, DIR_COMPANIES, DIR_USERS, LAW_FIRMS } from '../../_mock/users';
 import { CopyDashboardPicker, type DashboardSource } from './dialogs';
+import { liveFetch, useLiveAction } from '../live-api';
+import type { DirectoryCompany, DirectoryContact } from '@/lib/v2/repo/directory';
+
+/** Live mode: server-side directory search (debounced, at most 20 rows), scoped to the viewer by the API. */
+function useDirectorySearch<T>(path: string | null, key: string) {
+  const [q, setQ] = React.useState('');
+  const [items, setItems] = React.useState<T[] | null>(null);
+  const [loading, setLoading] = React.useState(false);
+  React.useEffect(() => { setQ(''); setItems(null); }, [key]);
+  React.useEffect(() => {
+    if (!path) return;
+    let off = false;
+    setLoading(true);
+    const t = window.setTimeout(() => {
+      liveFetch<Record<string, T[]>>(`${path}${path.includes('?') ? '&' : '?'}q=${encodeURIComponent(q.trim())}`)
+        .then(r => { if (!off) setItems(Object.values(r)[0] ?? []); })
+        .catch(() => { if (!off) setItems([]); })
+        .finally(() => { if (!off) setLoading(false); });
+    }, q ? 250 : 0);
+    return () => { off = true; window.clearTimeout(t); };
+  }, [path, q]);
+  return { q, setQ, items, loading };
+}
+const KIND_LABEL: Record<DirectoryContact['kind'], string> = { attorney: 'Attorney', external: 'External user', internal: 'Internal user' };
 
 export type InviteKind = 'external' | 'internal' | 'attorney' | 'company';
 
@@ -30,6 +54,18 @@ export interface InviteResult {
   domain?: string;
   adminName?: string;
   dashboard?: string;
+  /** Live mode: ids instead of names. */
+  companyId?: string;
+  lawFirmId?: string;
+  dashboardSource?: { sourceType: string; sourceId: string; mode: 'linked' | 'independent'; name: string };
+}
+
+/** Live mode data for the invite dialog (from the AWS database, scoped to the viewer). */
+export interface InviteLiveData {
+  practices: { id: string; name: string }[];
+  companies: { id: string; name: string; practiceIds: string[]; status?: string }[];
+  lawFirms: { id: string; name: string; practiceIds: string[] }[];
+  users: { email: string; name: string; status: string }[];
 }
 
 const TITLES: Record<InviteKind, string> = {
@@ -54,10 +90,10 @@ function Field({ label, required, hint, children, htmlFor }: { label: string; re
   );
 }
 
-function PracticeChecks({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+function PracticeChecks({ value, onChange, list = PRACTICES }: { value: string[]; onChange: (v: string[]) => void; list?: { id: string; name: string }[] }) {
   return (
     <div className="grid grid-cols-2 gap-2">
-      {PRACTICES.map(p => (
+      {list.map(p => (
         <label key={p.id} className={cn('flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm', value.includes(p.id) && 'border-primary bg-blue-50/50')}>
           <Checkbox checked={value.includes(p.id)} onCheckedChange={c => onChange(c ? [...value, p.id] : value.filter(x => x !== p.id))} />
           <span className="truncate">{p.name}</span>
@@ -72,13 +108,19 @@ export function InviteDialog({
   scope,
   onClose,
   onCreated,
+  live,
+  busy = false,
 }: {
   kind: InviteKind | null;
   scope: 'admin' | 'medical';
   onClose: () => void;
   onCreated: (r: InviteResult) => void;
+  live?: InviteLiveData;
+  busy?: boolean;
 }) {
-  const fixedPractice = scope === 'medical' ? 'c1' : '';
+  const practiceList = live?.practices ?? PRACTICES;
+  const fixedPractice = scope === 'medical' ? (live ? live.practices[0]?.id ?? '' : 'c1') : '';
+  const fixedName = live ? live.practices[0]?.name ?? '' : PRACTICES[0].name;
   const [practice, setPractice] = React.useState(fixedPractice);
   const [practices, setPractices] = React.useState<string[]>(fixedPractice ? [fixedPractice] : []);
   const [contact, setContact] = React.useState('manual');
@@ -134,9 +176,46 @@ export function InviteDialog({
   }, [kind, fixedPractice]);
 
   const contactPractice = kind === 'attorney' ? practices[0] : practice;
-  const contacts = (contactPractice && CONTACT_DIRECTORY[contactPractice]) || [];
-  const existing = DIR_USERS.find(u => u.email.toLowerCase() === email.trim().toLowerCase());
-  const companiesForPractice = DIR_COMPANIES.filter(c => c.practiceIds.includes(practice));
+  const contacts = live ? [] : (contactPractice && CONTACT_DIRECTORY[contactPractice]) || [];
+  // Live: people from the database (attorneys, external users; internal staff when inviting internal users).
+  const dirContacts = useDirectorySearch<DirectoryContact>(
+    live && kind && kind !== 'company' ? `/directory/contacts?for=${kind}${contactPractice ? `&practice=${encodeURIComponent(contactPractice)}` : ''}` : null,
+    `${kind}:${contactPractice}`,
+  );
+  const dirCompanies = useDirectorySearch<DirectoryCompany>(
+    live && kind === 'company' && step === 1 ? `/directory/companies?practices=${encodeURIComponent(practices.join(','))}` : null,
+    `${kind}:${practices.join(',')}`,
+  );
+  const [picked, setPicked] = React.useState<DirectoryContact | null>(null);
+  React.useEffect(() => setPicked(null), [kind]);
+  const run = useLiveAction();
+  const targetPractices = kind === 'attorney' ? practices : practice ? [practice] : [];
+  // Admin: someone who already has an account can be added to this practice instead of invited again.
+  const canAddExisting = !!live && scope === 'admin' && !!picked && picked.kind === kind && kind !== 'internal' && targetPractices.length > 0 && targetPractices.some(p => !picked.practiceIds.includes(p));
+  const addExisting = async () => {
+    if (!picked) return;
+    const r = await run(`/users/${encodeURIComponent(picked.id)}`, 'PATCH', { type: picked.kind, action: 'practices', practiceIds: Array.from(new Set([...picked.practiceIds, ...targetPractices])) }, `${picked.name} now has access to the selected practice${targetPractices.length === 1 ? '' : 's'}`);
+    if (r) onClose();
+  };
+  const pickLiveContact = (v: string) => {
+    setContact(v);
+    if (v === 'manual') { setPicked(null); return; }
+    const c = dirContacts.items?.[Number(v)];
+    if (!c) return;
+    setPicked(c);
+    setName(c.name);
+    setEmail(c.email);
+    setPhone(c.phone);
+    if (kind === 'attorney' && c.firmId && live?.lawFirms.some(f => f.id === c.firmId)) setLawFirm(c.firmId);
+    if (kind === 'external' && c.firmId && live?.companies.some(co => co.id === c.firmId && co.practiceIds.includes(practice))) setCompany(c.firmId);
+  };
+  const existing = (live ? live.users : DIR_USERS).find(u => u.email.toLowerCase() === email.trim().toLowerCase());
+  const companiesForPractice = live
+    ? live.companies.filter(c => c.practiceIds.includes(practice) && c.status !== 'Revoked')
+    : DIR_COMPANIES.filter(c => c.practiceIds.includes(practice));
+  const lawFirmOptions = live
+    ? live.lawFirms.filter(f => scope === 'admin' || f.practiceIds.includes(fixedPractice)).map(f => ({ value: f.id, label: f.name }))
+    : LAW_FIRMS.map(f => ({ value: f, label: f }));
 
   const pickContact = (v: string) => {
     setContact(v);
@@ -175,6 +254,7 @@ export function InviteDialog({
         domain: domain.trim(),
         adminName: adminName.trim() || undefined,
         dashboard: copyFrom ? (copyMode === 'independent' && copyName ? copyName : copyFrom.dashboard) : ctype === 'Law firm' ? 'Law Firm Template' : undefined,
+        dashboardSource: copyFrom && copyFrom.type ? { sourceType: copyFrom.type, sourceId: copyFrom.id, mode: copyMode, name: copyName } : undefined,
       });
       return;
     }
@@ -183,6 +263,8 @@ export function InviteDialog({
     if (!emailOk(email)) return setError('Enter a valid email address.');
     if (role === 'Other' && !otherRole.trim()) return setError('Specify the role.');
     if (existing) return setError(`${existing.email} already has a portal account.`);
+    const companyPick = kind === 'external' && company !== 'none' ? company : undefined;
+    const firmPick = kind === 'attorney' && lawFirm !== 'none' ? lawFirm : undefined;
     onCreated({
       kind: kind!,
       name: name.trim(),
@@ -190,8 +272,9 @@ export function InviteDialog({
       phone,
       practiceIds: kind === 'attorney' ? practices : [practice],
       role: kind === 'attorney' ? 'Attorney' : role === 'Other' ? `Other: ${otherRole.trim()}` : role,
-      company: kind === 'external' && company !== 'none' ? company : undefined,
-      lawFirm: kind === 'attorney' && lawFirm !== 'none' ? lawFirm : undefined,
+      company: live ? companiesForPractice.find(c => c.id === companyPick)?.name : companyPick,
+      lawFirm: live ? lawFirmOptions.find(f => f.value === firmPick)?.label : firmPick,
+      ...(live ? { companyId: companyPick, lawFirmId: firmPick } : {}),
     });
   };
 
@@ -217,12 +300,38 @@ export function InviteDialog({
           </ol>
           {step === 0 && (
             <Field label="Medical practices" required hint={scope === 'medical' ? 'Companies you invite get access to your practice only.' : 'The company sees cases from every practice you tick.'}>
-              {scope === 'medical' ? <p className="rounded-lg border bg-slate-50 px-3 py-2 text-sm">{PRACTICES[0].name}</p> : <PracticeChecks value={practices} onChange={setPractices} />}
+              {scope === 'medical' ? <p className="rounded-lg border bg-slate-50 px-3 py-2 text-sm">{fixedName}</p> : <PracticeChecks value={practices} onChange={setPractices} list={practiceList} />}
             </Field>
           )}
           {step === 1 && (
             <div className="space-y-3">
-              {practices.map(pid => {
+              {live && (
+                <Field label="Company directory" hint={dirCompanies.loading ? 'Searching…' : dirCompanies.items?.length ? `${dirCompanies.items.length} compan${dirCompanies.items.length === 1 ? 'y' : 'ies'} linked to the chosen practices${dirCompanies.items.length === 20 ? ' (first 20; search to narrow)' : ''}` : 'No companies found for these practices.'}>
+                  <Input value={dirCompanies.q} onChange={e => dirCompanies.setQ(e.target.value)} placeholder="Search companies by name or domain" aria-label="Search the company directory" />
+                  <Select
+                    value={dirPick.live || 'manual'}
+                    onValueChange={v => {
+                      setDirPick(d => ({ ...d, live: v }));
+                      const co = dirCompanies.items?.find(x => x.id === v);
+                      if (co) {
+                        setName(co.name);
+                        setDomain(co.domain);
+                        if (co.type === 'Law firm') setCtype('Law firm');
+                        else { setCtype('Other'); setCtypeOther(co.type); }
+                      }
+                    }}
+                  >
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="manual">Enter manually</SelectItem>
+                      {(dirCompanies.items ?? []).map(co => (
+                        <SelectItem key={co.id} value={co.id} disabled={co.linked}>{co.name}{co.domain ? ` (${co.domain})` : ''}{co.linked ? ' · already set up for these practices' : ''}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
+              {!live && practices.map(pid => {
                 const dir = COMPANY_DIRECTORY[pid] || [];
                 const pname = PRACTICES.find(p => p.id === pid)?.name;
                 return (
@@ -327,22 +436,41 @@ export function InviteDialog({
       <div className="space-y-3">
         {kind === 'attorney' && scope === 'admin' && (
           <Field label="Medical practices" hint="Optional. The attorney sees cases from the practices you tick.">
-            <PracticeChecks value={practices} onChange={setPractices} />
+            <PracticeChecks value={practices} onChange={setPractices} list={practiceList} />
           </Field>
         )}
         {kind !== 'attorney' && (
           <Field label="Medical practice" required>
             {scope === 'medical' ? (
-              <p className="rounded-lg border bg-slate-50 px-3 py-2 text-sm">{PRACTICES[0].name}</p>
+              <p className="rounded-lg border bg-slate-50 px-3 py-2 text-sm">{fixedName}</p>
             ) : (
               <Select value={practice} onValueChange={v => { setPractice(v); setCompany('none'); setContact('manual'); }}>
                 <SelectTrigger><SelectValue placeholder="Choose a practice" /></SelectTrigger>
-                <SelectContent>{PRACTICES.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+                <SelectContent>{practiceList.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
               </Select>
             )}
           </Field>
         )}
-        {kind !== 'internal' && (
+        {live && (
+          <Field
+            label="Pick from the contact directory"
+            hint={dirContacts.loading ? 'Searching…' : dirContacts.items?.length ? `${dirContacts.items.length} ${dirContacts.items.length === 1 ? 'person' : 'people'}${dirContacts.items.length === 20 ? ' (first 20; search to narrow)' : ''} you can see. Picking one fills in their details.` : 'Nobody found. Enter the details by hand.'}
+          >
+            <Input value={dirContacts.q} onChange={e => dirContacts.setQ(e.target.value)} placeholder="Search people by name or email" aria-label="Search the contact directory" />
+            <Select value={contact} onValueChange={pickLiveContact}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="manual">Enter manually</SelectItem>
+                {(dirContacts.items ?? []).map((c, i) => (
+                  <SelectItem key={`${c.kind}:${c.id}`} value={String(i)} disabled={c.inPractice}>
+                    {c.name} ({c.email}) · {KIND_LABEL[c.kind]}{c.firm ? `, ${c.firm}` : ''}{c.inPractice ? ' · already has access' : ''}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        )}
+        {kind !== 'internal' && !live && (
           <Field label="Pick from the contact directory" hint={contactPractice ? (contacts.length ? `${contacts.length} contacts available` : 'No contact directory found for this practice') : 'Choose a practice first'}>
             <Select value={contact} onValueChange={pickContact} disabled={!contactPractice}>
               <SelectTrigger><SelectValue /></SelectTrigger>
@@ -364,9 +492,10 @@ export function InviteDialog({
         {existing && (
           <div className="flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900 ring-1 ring-inset ring-amber-600/25">
             <span><span className="font-medium">{existing.name}</span> already has an account ({existing.status.toLowerCase()}).</span>
-            <Button size="sm" variant="outline" disabled={resent} onClick={() => { setResent(true); toast.success(`Invitation re-sent to ${existing.email}`); }}>
+            {canAddExisting && picked?.email.toLowerCase() === existing.email.toLowerCase() && <Button size="sm" variant="outline" onClick={addExisting} disabled={busy}><Plus className="h-3.5 w-3.5" /> Add to practice</Button>}
+            {!live && <Button size="sm" variant="outline" disabled={resent} onClick={() => { setResent(true); toast.success(`Invitation re-sent to ${existing.email}`); }}>
               {resent ? <><Check className="h-3.5 w-3.5" /> Sent</> : <><Mail className="h-3.5 w-3.5" /> Resend invite</>}
-            </Button>
+            </Button>}
           </div>
         )}
         <Field label="Phone" hint="Optional. Used for two-step sign-in. Include the country code." htmlFor="inv-phone"><Input id="inv-phone" value={phone} onChange={e => setPhone(e.target.value)} placeholder="+1 404 555 0100" /></Field>
@@ -391,7 +520,7 @@ export function InviteDialog({
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">None (direct user)</SelectItem>
-                {companiesForPractice.map(c => <SelectItem key={c.id} value={c.name}>{c.name}</SelectItem>)}
+                {companiesForPractice.map(c => <SelectItem key={c.id} value={live ? c.id : c.name}>{c.name}</SelectItem>)}
               </SelectContent>
             </Select>
           </Field>
@@ -402,7 +531,7 @@ export function InviteDialog({
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="none">None (solo attorney)</SelectItem>
-                {LAW_FIRMS.map(f => <SelectItem key={f} value={f}>{f}</SelectItem>)}
+                {lawFirmOptions.map(f => <SelectItem key={f.value} value={f.value}>{f.label}</SelectItem>)}
               </SelectContent>
             </Select>
           </Field>
@@ -438,7 +567,7 @@ export function InviteDialog({
           )}
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           {lastStep ? (
-            <Button onClick={submit}>
+            <Button onClick={submit} disabled={busy}>
               {kind === 'attorney' ? <Plus className="h-4 w-4" /> : <Send className="h-4 w-4" />}
               {domainWarn ? 'Yes, send invitation' : kind === 'attorney' ? 'Add attorney' : 'Send invitation'}
             </Button>
@@ -458,16 +587,18 @@ export function ManageClientsDialog({
   onClose,
   onChange,
   confirmRemove,
+  practices: practiceList = PRACTICES,
 }: {
   target: { id: string; name: string; kindLabel: 'company' | 'attorney'; practiceIds: string[] } | null;
   onClose: () => void;
   onChange: (id: string, practiceIds: string[]) => void;
   confirmRemove: (practiceName: string, run: () => void) => void;
+  practices?: { id: string; name: string }[];
 }) {
   const [pick, setPick] = React.useState('');
   React.useEffect(() => setPick(''), [target]);
   if (!target) return <Dialog open={false} />;
-  const free = PRACTICES.filter(p => !target.practiceIds.includes(p.id));
+  const free = practiceList.filter(p => !target.practiceIds.includes(p.id));
   return (
     <Dialog open={!!target} onOpenChange={o => !o && onClose()}>
       <DialogContent className="max-w-md">
@@ -480,7 +611,7 @@ export function ManageClientsDialog({
           <div className="flex flex-wrap gap-1.5">
             {target.practiceIds.length === 0 && <span className="text-sm text-muted-foreground">None yet</span>}
             {target.practiceIds.map(id => {
-              const p = PRACTICES.find(x => x.id === id)!;
+              const p = practiceList.find(x => x.id === id) ?? { id, name: id };
               return (
                 <Badge key={id} variant="info" className="gap-1 pr-1">
                   {p.name}
@@ -510,7 +641,7 @@ export function ManageClientsDialog({
             disabled={!pick}
             onClick={() => {
               onChange(target.id, [...target.practiceIds, pick]);
-              toast.success(`Added ${PRACTICES.find(p => p.id === pick)?.name}`);
+              toast.success(`Added ${practiceList.find(p => p.id === pick)?.name}`);
               setPick('');
             }}
           >

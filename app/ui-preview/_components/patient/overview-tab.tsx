@@ -11,7 +11,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { StatusPill } from '../home-views';
 import { fmtDate, fmtMoney } from '../../_mock/data';
-import { OVERVIEW_SECTIONS, type OverviewField, type PatientProfile } from '../../_mock/patient';
+import { OVERVIEW_SECTIONS, type FieldType, type PatientProfile } from '../../_mock/patient';
+
+type OverviewField = { key: string; label: string; type: FieldType; editable?: boolean; options?: string[] };
+type Section = { id: string; title: string; icon: keyof typeof ICONS; tone: keyof typeof TONES; fields: OverviewField[] };
 
 const ICONS = { briefcase: Briefcase, user: User, scale: Scale, dollar: DollarSign, stethoscope: Stethoscope };
 const TONES = {
@@ -32,17 +35,22 @@ function show(f: OverviewField, v: any) {
   return String(v);
 }
 
-/* Admin-configured sections of fields. Fields the admin marked editable get a pencil. */
-export function OverviewTab({ patient, readOnly, onChange }: { patient: PatientProfile; readOnly: boolean; onChange: (key: string, v: any) => void }) {
+/* Admin-configured sections of fields. Fields the admin marked editable get a pencil.
+   Live mode passes the sections from the practice's overviewConfig and their values; the parent saves edits. */
+export function OverviewTab({ patient, readOnly, onChange, sections, values, live = false }: {
+  patient: PatientProfile; readOnly: boolean; onChange: (key: string, v: any) => void; sections?: Section[]; values?: Record<string, any>; live?: boolean;
+}) {
+  const secs: Section[] = sections ?? OVERVIEW_SECTIONS;
+  const data: Record<string, any> = values ?? patient;
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card px-4 py-3 shadow-surface">
         <span className="text-sm text-muted-foreground">Current status</span>
-        <StatusPill value={patient.status} />
-        <span className="text-xs text-muted-foreground">Last updated {fmtDate(patient.updated)}</span>
+        {patient.status ? <StatusPill value={patient.status} /> : <span className="text-sm text-muted-foreground">—</span>}
+        {patient.updated && <span className="text-xs text-muted-foreground">Last updated {fmtDate(patient.updated)}</span>}
       </div>
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {OVERVIEW_SECTIONS.map(s => {
+        {secs.map(s => {
           const Icon = ICONS[s.icon];
           return (
             <section key={s.id} className="relative overflow-hidden rounded-xl border bg-card shadow-surface">
@@ -57,9 +65,9 @@ export function OverviewTab({ patient, readOnly, onChange }: { patient: PatientP
                     <dt className="pt-0.5 text-xs text-muted-foreground">{f.label}</dt>
                     <dd className="min-w-0 text-right text-sm font-medium text-foreground">
                       {f.editable && !readOnly ? (
-                        <FieldEditor field={f} value={patient[f.key]} onSave={v => { onChange(f.key, v); toast.success(`${f.label} updated`, { description: 'Saved (preview)' }); }} />
+                        <FieldEditor field={f} value={data[f.key]} onSave={v => { onChange(f.key, v); if (!live) toast.success(`${f.label} updated`, { description: 'Saved (preview)' }); }} />
                       ) : (
-                        <span className={cn(f.type === 'long_text' && 'block text-left font-normal text-slate-700')}>{show(f, patient[f.key])}</span>
+                        <span className={cn(f.type === 'long_text' && 'block text-left font-normal text-slate-700')}>{f.type === 'status' && data[f.key] ? <StatusPill value={data[f.key]} /> : show(f, data[f.key])}</span>
                       )}
                     </dd>
                   </div>
@@ -76,7 +84,7 @@ export function OverviewTab({ patient, readOnly, onChange }: { patient: PatientP
 function FieldEditor({ field, value, onSave }: { field: OverviewField; value: any; onSave: (v: any) => void }) {
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState('');
-  const begin = () => { setDraft(field.type === 'date' ? String(value).slice(0, 10) : String(value ?? '')); setEditing(true); };
+  const begin = () => { setDraft(field.type === 'date' ? String(value ?? '').slice(0, 10) : String(value ?? '')); setEditing(true); };
   const save = () => { setEditing(false); onSave(field.type === 'date' ? new Date(draft + 'T12:00:00').toISOString() : draft); };
 
   if (field.type === 'long_text') {

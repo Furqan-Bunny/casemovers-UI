@@ -22,6 +22,9 @@ import { P } from '../../_mock/nav';
 import { EXISTING_PATIENT_NAMES, PHONE_REGIONS, REFERRAL_TYPES, RELATION_CONTACTS, SUBMIT_TARGETS } from '../../_mock/patient';
 
 import { Loader } from '@/components/ui/loader';
+import { usePerson } from '../viewer';
+import { LiveError, liveFetch } from '../live-api';
+import type { LiveSubmit, SubmitContact } from '@/lib/v2/repo/submissions';
 const STEPS = [
   { id: 'dest', title: 'Where it goes' },
   { id: 'patient', title: 'Patient' },
@@ -43,16 +46,19 @@ function formatPhone(v: string) {
   return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
 }
 
-export function SubmitCaseForm({ role }: { role: string }) {
+export function SubmitCaseForm({ role, live }: { role: string; live?: LiveSubmit }) {
   const r = role as PreviewRole;
   const sp = useSearchParams();
-  const state = sp.get('state');
-  const person = ROLE_PERSON[r] || ROLE_PERSON.attorney;
-  const targets = role === 'provider' || role === 'non-provider' ? SUBMIT_TARGETS.slice(0, 1) : SUBMIT_TARGETS;
+  const signedIn = usePerson(role);
+  const person = live ? signedIn : ROLE_PERSON[r] || ROLE_PERSON.attorney;
+  const targets = live ? live.targets : role === 'provider' || role === 'non-provider' ? SUBMIT_TARGETS.slice(0, 1) : SUBMIT_TARGETS;
+  // Live: the page state comes from the database (company switch / allowed practices), not the URL.
+  const state = live ? (live.disabled ? 'disabled' : targets.length === 0 ? 'none' : null) : sp.get('state');
+  const contacts: SubmitContact[] = live ? live.contacts : RELATION_CONTACTS;
   const selectable = targets.length > 1;
 
   const [step, setStep] = React.useState(0);
-  const [f, setF] = React.useState<Form>(() => EMPTY(selectable ? '' : targets[0].clientId));
+  const [f, setF] = React.useState<Form>(() => EMPTY(selectable ? '' : targets[0]?.clientId ?? ''));
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [checking, setChecking] = React.useState(false);
   const [duplicate, setDuplicate] = React.useState(false);
@@ -62,21 +68,33 @@ export function SubmitCaseForm({ role }: { role: string }) {
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => { setF(s => ({ ...s, [k]: v })); setErrors(e => ({ ...e, [k]: '' })); };
   const target = targets.find(t => t.clientId === f.clientId);
-  const referral = REFERRAL_TYPES[f.clientId] || REFERRAL_TYPES.c1;
+  const referral = live
+    ? (live.targets.find(t => t.clientId === f.clientId)?.referral ?? { label: 'Referral type', options: [] })
+    : REFERRAL_TYPES[f.clientId] || REFERRAL_TYPES.c1;
 
-  // Duplicate check: same patient name already on the practice's board (debounced).
+  // Duplicate check: same practice + date of birth + similar name (debounced). Live: asks the server.
   React.useEffect(() => {
-    if (f.name.trim().length < 3 || !f.dob) { setDuplicate(false); return; }
+    if (f.name.trim().length < 3 || !f.dob || (live && !f.clientId)) { setDuplicate(false); return; }
     setChecking(true);
-    const t = setTimeout(() => {
-      const dup = EXISTING_PATIENT_NAMES.has(f.name.trim().toLowerCase());
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      let dup = false;
+      if (live) {
+        try {
+          const qs = new URLSearchParams({ clientId: f.clientId, name: f.name.trim(), dob: f.dob });
+          dup = (await liveFetch<{ duplicate: boolean }>(`/submissions/duplicate?${qs}`)).duplicate;
+        } catch { dup = false; }
+      } else {
+        dup = EXISTING_PATIENT_NAMES.has(f.name.trim().toLowerCase());
+      }
+      if (cancelled) return;
       setDuplicate(dup);
       setDupAck(false);
       setChecking(false);
       if (dup) toast.warning('A case with this patient name and date of birth may already exist', { duration: 5000 });
     }, 500);
-    return () => clearTimeout(t);
-  }, [f.name, f.dob]);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [f.name, f.dob, f.clientId, live]);
 
   const validate = (s: number) => {
     const e: Record<string, string> = {};
@@ -99,9 +117,22 @@ export function SubmitCaseForm({ role }: { role: string }) {
   };
   const next = () => { if (validate(step)) setStep(s => Math.min(3, s + 1)); else toast.error('Please fix the highlighted fields'); };
   const clear = () => { setF(s => EMPTY(s.clientId, s.region)); setErrors({}); setDuplicate(false); setStep(selectable ? 0 : 1); toast('Form cleared'); };
-  const submit = () => {
+  const submit = async () => {
     if (duplicate && !dupAck) { toast.error('Confirm you want to create another case for this patient'); return; }
     setSubmitting(true);
+    if (live) {
+      try {
+        await liveFetch('/submissions', 'POST', { ...f, confirmDuplicate: duplicate && dupAck });
+        setDone({ name: f.name, practice: target?.clientName || '' });
+        toast.success('Case submitted successfully!');
+      } catch (e) {
+        if (e instanceof LiveError && e.status === 409) { setDuplicate(true); setDupAck(false); setStep(3); toast.warning(e.message, { duration: 6000 }); }
+        else toast.error(e instanceof Error ? e.message : 'Something went wrong.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     setTimeout(() => {
       setSubmitting(false);
       setDone({ name: f.name, practice: target?.clientName || '' });
@@ -114,7 +145,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
       <div className="mx-auto max-w-2xl">
         <PageHeader title="Submit new case" />
         <EmptyState icon={Lock} title="Submit case unavailable" description="Submitting cases is not enabled for your organization. Please contact your administrator." action={<Button variant="outline" asChild><Link href={P(r)}>Back to dashboard</Link></Button>} />
-        <PreviewStates role={r} />
+        {!live && <PreviewStates role={r} />}
       </div>
     );
   }
@@ -123,7 +154,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
       <div className="mx-auto max-w-2xl">
         <PageHeader title="Submit new case" />
         <EmptyState icon={Building2} title="No practices available" description="None of the practices you work with accept case submissions yet. Ask your administrator to turn on the submit form for a practice." />
-        <PreviewStates role={r} />
+        {!live && <PreviewStates role={r} />}
       </div>
     );
   }
@@ -135,7 +166,11 @@ export function SubmitCaseForm({ role }: { role: string }) {
           <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-50 text-emerald-600"><CheckCircle2 className="h-7 w-7" /></span>
           <h2 className="mt-4 text-xl font-semibold">Case submitted</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            <span className="font-medium text-foreground">{done.name}</span> has been added to the Case Management board at {done.practice} with status <span className="font-medium text-foreground">New referral</span>.
+            {live ? (
+              <><span className="font-medium text-foreground">{done.name}</span> was saved for {done.practice} as a <span className="font-medium text-foreground">pending</span> case. It goes to the practice&apos;s Monday board once Monday is connected.</>
+            ) : (
+              <><span className="font-medium text-foreground">{done.name}</span> has been added to the Case Management board at {done.practice} with status <span className="font-medium text-foreground">New referral</span>.</>
+            )}
           </p>
           <div className="mt-6 flex flex-wrap justify-center gap-2">
             <Button onClick={() => { setDone(null); setF(s => EMPTY(s.clientId, s.region)); setStep(selectable ? 0 : 1); setDuplicate(false); }}>Submit another case</Button>
@@ -208,7 +243,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
                       </div>
                     ) : (
                       <p className="inline-flex items-center gap-2 rounded-full bg-emerald-50 px-3 py-1 text-sm text-emerald-800 ring-1 ring-inset ring-emerald-600/20">
-                        <Building2 className="h-3.5 w-3.5" /> Submitting to <span className="font-medium">{targets[0].clientName}</span>
+                        <Building2 className="h-3.5 w-3.5" /> Submitting to <span className="font-medium">{targets[0]?.clientName}</span>
                       </p>
                     )}
                   </>
@@ -276,7 +311,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
                     <div className="grid gap-4 sm:grid-cols-2">
                       <div>
                         <Label>Referring contact</Label>
-                        <RelationSelect value={f.contact} onChange={v => set('contact', v)} />
+                        <RelationSelect contacts={contacts} value={f.contact} onChange={v => set('contact', v)} />
                       </div>
                       <div>
                         <Label>Priority</Label>
@@ -314,7 +349,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
                     )}
                     <ReviewBlock title="Where it goes" onEdit={() => setStep(0)} rows={[['Practice', target?.clientName || '—'], ['Submitted by', `${person.name} (${person.email})`]]} />
                     <ReviewBlock title="Patient" onEdit={() => setStep(1)} rows={[['Name', f.name], ['Date of birth', f.dob ? fmtDate(f.dob + 'T12:00:00') : '—'], ['Phone', `${f.region} ${f.phone}`], ['Email', f.email || '—'], ['Address', f.address]]} />
-                    <ReviewBlock title="Injury and referral" onEdit={() => setStep(2)} rows={[['Date of injury', f.doi ? fmtDate(f.doi + 'T12:00:00') : '—'], [referral.label, f.referral], ['Referring contact', RELATION_CONTACTS.find(c => c.id === f.contact)?.name || '—'], ['Priority', f.priority], ['Notes', f.notes || '—']]} />
+                    <ReviewBlock title="Injury and referral" onEdit={() => setStep(2)} rows={[['Date of injury', f.doi ? fmtDate(f.doi + 'T12:00:00') : '—'], [referral.label, f.referral], ['Referring contact', contacts.find(c => c.id === f.contact)?.name || '—'], ['Priority', f.priority], ['Notes', f.notes || '—']]} />
                   </>
                 )}
               </motion.div>
@@ -343,7 +378,7 @@ export function SubmitCaseForm({ role }: { role: string }) {
               <li className="flex gap-2"><Building2 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" /> You can follow it from that practice&apos;s case dashboard.</li>
             </ul>
           </div>
-          <PreviewStates role={r} />
+          {!live && <PreviewStates role={r} />}
         </aside>
       </div>
     </div>
@@ -366,11 +401,11 @@ function ReviewBlock({ title, rows, onEdit }: { title: string; rows: [string, st
   );
 }
 
-function RelationSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function RelationSelect({ contacts, value, onChange }: { contacts: SubmitContact[]; value: string; onChange: (v: string) => void }) {
   const [open, setOpen] = React.useState(false);
   const [q, setQ] = React.useState('');
-  const sel = RELATION_CONTACTS.find(c => c.id === value);
-  const list = RELATION_CONTACTS.filter(c => `${c.name} ${c.email} ${c.type}`.toLowerCase().includes(q.toLowerCase()));
+  const sel = contacts.find(c => c.id === value);
+  const list = contacts.filter(c => `${c.name} ${c.email} ${c.type}`.toLowerCase().includes(q.toLowerCase()));
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>

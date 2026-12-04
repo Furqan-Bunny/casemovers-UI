@@ -24,6 +24,8 @@ import { PRACTICES } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { BODY_PARTS, Q_TYPES, defaultIntakePages, type IntakePage, type IntakeQuestion, type QType } from '../../_mock/setup';
 import { ConfirmDelete } from './common';
+import { useLiveAction } from '../live-api';
+import type { LiveIntakeForm } from '@/lib/v2/repo/intake';
 import { DropLine, DropZone, dragSource, dropTarget, placeInList, useDnd, type DragPayload, type DropPos } from '@/components/builder/dnd';
 
 const Q_ICON: Record<QType, React.ComponentType<{ className?: string }>> = {
@@ -78,13 +80,38 @@ function writeIntakeDraft(clientId: string, d: IntakeDraft) {
   }
 }
 
+/* Live mode: the database holds the saved form. Unsaved edits are cached for this tab (so the full
+   preview page can show them) and are dropped as soon as the saved form in the database differs. */
+const liveDraftKey = (clientId: string) => `cm.preview.intake.live.${clientId}`;
+/** The saved form for live mode: the stored one, or an empty form when the practice uses the default. */
+export function liveSavedForm(live: LiveIntakeForm): FormState {
+  return (live.saved as FormState | null) ?? { formName: 'New patient intake', active: true, defaultLanguage: 'en', languages: ['en', 'es'], pages: [] };
+}
+export function readLiveIntakeDraft(live: LiveIntakeForm): IntakeDraft | null {
+  try {
+    const raw = window.sessionStorage.getItem(liveDraftKey(live.clientId));
+    const d = raw ? (JSON.parse(raw) as IntakeDraft) : null;
+    return d && JSON.stringify(d.saved) === JSON.stringify(liveSavedForm(live)) ? d : null;
+  } catch {
+    return null;
+  }
+}
+function writeLiveIntakeDraft(clientId: string, d: IntakeDraft) {
+  try {
+    window.sessionStorage.setItem(liveDraftKey(clientId), JSON.stringify({ saved: d.saved, form: d.form }));
+  } catch {
+    /* edits just won't survive navigation */
+  }
+}
+
 const newQuestion = (type: QType = 'text'): IntakeQuestion => ({
   id: uid('q'), type, required: false, label: '', helpText: '', placeholder: '', options: type === 'radio' || type === 'checkbox' ? ['Option 1', 'Option 2'] : [], minValue: 1, maxValue: 10, minLabel: 'No pain', maxLabel: 'Worst pain', bodyParts: BODY_PARTS,
 });
 
-export function IntakeBuilder({ role, clientId }: { role: 'admin' | 'medical'; clientId: string }) {
-  const practice = PRACTICES.find(p => p.id === clientId)!;
-  const [saved, setSaved] = React.useState<FormState>(() => initialState(clientId));
+export function IntakeBuilder({ role, clientId, live }: { role: 'admin' | 'medical'; clientId: string; live?: LiveIntakeForm }) {
+  const practice = live ? { name: live.practice } : PRACTICES.find(p => p.id === clientId)!;
+  const run = useLiveAction();
+  const [saved, setSaved] = React.useState<FormState>(() => (live ? liveSavedForm(live) : initialState(clientId)));
   const [form, setForm] = React.useState<FormState>(saved);
   const [past, setPast] = React.useState<FormState[]>([]);
   const [pageId, setPageId] = React.useState<string | null>(form.pages[0]?.id ?? null);
@@ -92,13 +119,23 @@ export function IntakeBuilder({ role, clientId }: { role: 'admin' | 'medical'; c
   const [addPage, setAddPage] = React.useState(false);
   const [newTitle, setNewTitle] = React.useState('');
   const [confirm, setConfirm] = React.useState<null | { kind: 'page' | 'question'; id: string; label: string }>(null);
-  const [sms, setSms] = React.useState(clientId !== 'c3');
+  const [sms, setSms] = React.useState(live ? live.sms : clientId !== 'c3');
   const dirty = JSON.stringify(form) !== JSON.stringify(saved);
   const previewHref = role === 'admin' ? P('admin', `/intake-forms/${clientId}/preview`) : P('medical', '/intake-forms/preview');
 
   // Restore this tab's draft once, then keep it up to date.
   const [restored, setRestored] = React.useState(false);
   React.useEffect(() => {
+    if (live) {
+      const base = liveSavedForm(live);
+      const d = readLiveIntakeDraft(live);
+      setSaved(base);
+      setForm(d?.form ?? base);
+      setPageId((d?.form ?? base).pages[0]?.id ?? null);
+      setSms(live.sms);
+      setRestored(true);
+      return;
+    }
     const d = readIntakeDraft(clientId);
     if (d) {
       setSaved(d.saved);
@@ -108,10 +145,12 @@ export function IntakeBuilder({ role, clientId }: { role: 'admin' | 'medical'; c
     }
     setRestored(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clientId]);
+  }, [clientId, live]);
   React.useEffect(() => {
-    if (restored) writeIntakeDraft(clientId, { saved, form, sms });
-  }, [restored, clientId, saved, form, sms]);
+    if (!restored) return;
+    if (live) writeLiveIntakeDraft(clientId, { saved, form });
+    else writeIntakeDraft(clientId, { saved, form, sms });
+  }, [restored, clientId, saved, form, sms, live]);
 
   const update = (fn: (f: FormState) => FormState) => {
     setPast(p => [...p.slice(-30), form]);
@@ -134,7 +173,13 @@ export function IntakeBuilder({ role, clientId }: { role: 'admin' | 'medical'; c
     return () => window.removeEventListener('beforeunload', h);
   }, [dirty]);
 
-  const save = () => {
+  const save = async () => {
+    if (live) {
+      const snapshot = form;
+      const ok = await run(`/intake/${encodeURIComponent(clientId)}`, 'PUT', { form: snapshot }, 'Saved. Patients get the new form on their next link.');
+      if (ok) { setSaved(snapshot); setPast([]); }
+      return;
+    }
     setSaved(form);
     setPast([]);
     toast.success('Saved (preview)', { description: 'Patients get the new form on their next link.' });
@@ -319,7 +364,10 @@ export function IntakeBuilder({ role, clientId }: { role: 'admin' | 'medical'; c
               <p className="flex items-center gap-2 text-sm font-medium"><MessageSquareText className="h-4 w-4 text-muted-foreground" /> Intake text message</p>
               <p className="mt-1 text-xs text-muted-foreground">Send patients a text message with a link to complete their intake form.</p>
             </div>
-            <Switch checked={sms} aria-label="Intake text message" onCheckedChange={v => { setSms(v); toast.success(v ? 'Intake SMS enabled' : 'Intake SMS disabled'); }} />
+            <Switch checked={sms} aria-label="Intake text message" onCheckedChange={async v => {
+              if (live) { if (await run(`/intake/${encodeURIComponent(clientId)}`, 'PATCH', { sms: v }, v ? 'Intake SMS enabled' : 'Intake SMS disabled')) setSms(v); return; }
+              setSms(v); toast.success(v ? 'Intake SMS enabled' : 'Intake SMS disabled');
+            }} />
           </div>
           <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
             {sms ? <>&ldquo;{practice.name}: please fill in your intake form before your visit: https://cm.example/i/7Hq2&rdquo;</> : 'No text is sent. Staff share the link by hand.'}

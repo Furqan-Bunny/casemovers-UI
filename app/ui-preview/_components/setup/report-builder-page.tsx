@@ -10,14 +10,65 @@ import { ROLE_BOARDS } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { boardsForPractice, reportsForPractice, type SetupReport } from '../../_mock/setup';
 import { readReports, writeReports } from '../../_mock/dashboard-store';
-import { ReportBuilder, blankReport } from './report-builder';
+import { ReportBuilder, blankReport, type LiveField, type ReportBoardDef } from './report-builder';
+import { useLiveAction } from '../live-api';
+
+export interface LiveReportBuilder { clientId: string; defs: ReportBoardDef[]; boardsAvailable: string[]; report: SetupReport | null; found: boolean; portalFields: LiveField[] }
+
+/** Live mode: saves custom_reports through /api/preview-data/reports. */
+function LiveReportBuilderPage({ role, id, live }: { role: 'admin' | 'medical'; id?: string; live: LiveReportBuilder }) {
+  const router = useRouter();
+  const run = useLiveAction();
+  const [saving, setSaving] = React.useState(false);
+  const listHref = `${P(role, '/custom-reports')}${role === 'admin' && live.clientId ? `?client=${encodeURIComponent(live.clientId)}` : ''}`;
+  const initial = React.useMemo(() => live.report ?? blankReport(live.clientId), [live]);
+  const liveCtx = React.useMemo(() => ({ clientId: live.clientId, portalFields: live.portalFields }), [live.clientId, live.portalFields]);
+  if (!live.found || !live.clientId) {
+    return (
+      <EmptyState
+        icon={FileText}
+        title={live.clientId ? 'This report no longer exists' : 'Choose a practice first'}
+        description={live.clientId ? 'It may have been deleted. Go back to the list to pick another one.' : 'Reports belong to a practice. Pick one on the list page.'}
+        action={<Button onClick={() => router.push(listHref)}>Back to custom reports</Button>}
+      />
+    );
+  }
+  const onSave = async (r: SetupReport) => {
+    const { defs: _d, ...report } = r as SetupReport & { defs?: unknown };
+    setSaving(true);
+    const ok = id
+      ? await run(`/reports/${encodeURIComponent(id)}`, 'PUT', { report }, `Updated "${r.name}"`)
+      : await run('/reports', 'POST', { clientId: live.clientId, report }, `Created "${r.name}"`);
+    setSaving(false);
+    if (ok) router.push(listHref);
+  };
+  return (
+    <ReportBuilder
+      variant="page"
+      initial={initial}
+      isEdit={!!id}
+      role={role}
+      boardsAvailable={live.boardsAvailable}
+      boardDefs={live.defs}
+      live={liveCtx}
+      saving={saving}
+      onSave={onSave}
+      onCancel={() => router.push(listHref)}
+    />
+  );
+}
 
 function boardsAvailableFor(clientId: string) {
   return clientId === 'c4' ? [] : clientId === 'c3' ? boardsForPractice('c3').map(b => b.boardSlug) : ROLE_BOARDS.medical;
 }
 
 /** Full-page report builder (create when no id, edit otherwise). */
-export function ReportBuilderPage({ role, id }: { role: 'admin' | 'medical'; id?: string }) {
+export function ReportBuilderPage({ role, id, live }: { role: 'admin' | 'medical'; id?: string; live?: LiveReportBuilder }) {
+  if (live) return <LiveReportBuilderPage role={role} id={id} live={live} />;
+  return <MockReportBuilderPage role={role} id={id} />;
+}
+
+function MockReportBuilderPage({ role, id }: { role: 'admin' | 'medical'; id?: string }) {
   const isAdmin = role === 'admin';
   const router = useRouter();
   const params = useSearchParams();

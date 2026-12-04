@@ -12,14 +12,14 @@ import {
 import { PRACTICES, initials } from '../../_mock/data';
 
 /* Practice picker used by the admin setup pages. */
-export function PracticePicker({ value, onChange, className, placeholder = 'Choose a practice' }: { value: string; onChange: (v: string) => void; className?: string; placeholder?: string }) {
+export function PracticePicker({ value, onChange, className, placeholder = 'Choose a practice', practices }: { value: string; onChange: (v: string) => void; className?: string; placeholder?: string; practices?: { id: string; name: string }[] }) {
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger className={cn('w-full sm:w-72', className)} aria-label="Practice">
         <SelectValue placeholder={placeholder} />
       </SelectTrigger>
       <SelectContent>
-        {PRACTICES.map(p => (
+        {(practices ?? PRACTICES).map(p => (
           <SelectItem key={p.id} value={p.id}>
             <span className="flex items-center gap-2">
               <span className="flex h-5 w-5 items-center justify-center rounded bg-secondary-50 text-[9px] font-semibold text-secondary-700">{initials(p.name)}</span>

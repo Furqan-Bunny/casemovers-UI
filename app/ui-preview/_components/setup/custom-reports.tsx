@@ -22,7 +22,9 @@ import { allReports, reportsForPractice, runsFor, type SetupReport } from '../..
 import { P } from '../../_mock/nav';
 import { readReports, writeReports } from '../../_mock/dashboard-store';
 import { ConfirmDelete, Pager, PracticePicker, SearchBox, SortSelect, downloadFile, slug, usePaged } from './common';
-import { ReportChart, allFields, cellOut, chartData, countdown, nextSend, reportRows, scheduleText, toCsv } from './report-builder';
+import { ReportChart, allFields, cellOut, chartData, countdown, nextSend, reportRows, scheduleText, toCsv, type LiveResult } from './report-builder';
+import { liveFetch, useLiveAction } from '../live-api';
+import type { LiveReports } from '@/lib/v2/repo/reports';
 
 import { Loader } from '@/components/ui/loader';
 type Run = ReturnType<typeof runsFor>[number];
@@ -33,14 +35,25 @@ const SOURCE: Record<string, { label: string; icon: React.ComponentType<{ classN
 };
 const RUN_BADGE: Record<string, 'success' | 'info' | 'warning' | 'destructive' | 'neutral'> = { Sent: 'success', Downloaded: 'info', Partial: 'warning', Failed: 'destructive', Draft: 'neutral' };
 
-export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
+export function CustomReportsPage({ role, live }: { role: 'admin' | 'medical'; live?: LiveReports }) {
   const isAdmin = role === 'admin';
   const [mode, setMode] = React.useState<'mine' | 'tracking'>('mine');
   const router = useRouter();
   const params = useSearchParams();
-  const [clientId, setClientId] = React.useState(isAdmin ? params.get('client') || '' : 'c1');
-  const [reports, setReports] = React.useState<SetupReport[]>([]);
-  const [runs, setRuns] = React.useState<Record<string, Run[]>>({});
+  const run = useLiveAction();
+  const [clientIdState, setClientIdState] = React.useState(isAdmin ? params.get('client') || '' : 'c1');
+  const clientId = live ? live.clientId : clientIdState;
+  const setClientId = (v: string) => {
+    if (live) router.push(`${P(role, '/custom-reports')}?client=${encodeURIComponent(v)}`);
+    else setClientIdState(v);
+  };
+  const [reports, setReports] = React.useState<SetupReport[]>(live?.reports ?? []);
+  const [runs, setRuns] = React.useState<Record<string, Run[]>>(live?.runs ?? {});
+  React.useEffect(() => { if (live) { setReports(live.reports); setRuns(live.runs); } }, [live]);
+  // Live: reports carry their practice's board definitions; rows come from the server (report-run.ts).
+  const wd = <T extends SetupReport>(r: T) => (live ? { ...r, defs: live.defs } : r);
+  const [liveResult, setLiveResult] = React.useState<LiveResult | null>(null);
+  const [csvBusy, setCsvBusy] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [tab, setTab] = React.useState('all');
   const [q, setQ] = React.useState('');
@@ -57,7 +70,7 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
   }, []);
 
   React.useEffect(() => {
-    if (!clientId) return;
+    if (!clientId || live) return;
     setLoading(true);
     const t = setTimeout(() => {
       const rs = readReports<SetupReport>(clientId, () => reportsForPractice(clientId));
@@ -67,12 +80,12 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
       setLoading(false);
     }, 450);
     return () => clearTimeout(t);
-  }, [clientId]);
+  }, [clientId, live]);
 
   // Keep list changes so the full-page builder sees them.
   React.useEffect(() => {
-    if (clientId && !loading && loadedFor.current === clientId) writeReports(clientId, reports);
-  }, [reports, loading, clientId]);
+    if (!live && clientId && !loading && loadedFor.current === clientId) writeReports(clientId, reports);
+  }, [reports, loading, clientId, live]);
   // Create and edit open the full-page builder.
   const openBuilder = (pid: string, id?: string) => {
     const qs = isAdmin ? `?client=${pid}` : '';
@@ -100,7 +113,14 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
     setRuns(rs => ({ ...rs, [r.id]: [{ id: `${r.id}-m${Date.now()}`, at: new Date().toISOString(), status, trigger: 'manual', recipients: 0, runBy: isAdmin ? 'Morgan Hale' : 'Dr. Priya Raman', rows: reportRows(r).length }, ...(rs[r.id] || [])] }));
     setReports(rs => rs.map(x => (x.id === r.id ? { ...x, lastRun: new Date().toISOString(), lastStatus: status } : x)));
   };
-  const runNow = (r: SetupReport) => {
+  const runNow = async (r: SetupReport) => {
+    if (live) {
+      setRunning(r.id);
+      const ok = await run<{ rows: number; result: LiveResult }>(`/reports/${encodeURIComponent(r.id)}/runs`, 'POST', {}, x => `Report generated: ${x.rows} row${x.rows === 1 ? '' : 's'}`);
+      setRunning(null);
+      if (ok) { setLiveResult(ok.result); setResult(r); }
+      return;
+    }
     setRunning(r.id);
     setTimeout(() => {
       setRunning(null);
@@ -109,17 +129,31 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
       toast.success(r.type === 'chart' ? 'Report generated' : 'Report generated and downloaded');
     }, 700);
   };
-  const csv = (r: SetupReport) => {
-    downloadFile(`${slug(r.name)}.csv`, toCsv(r), 'text/csv');
+  const csv = async (r: SetupReport) => {
+    if (live) {
+      // The dialog's result when it is this report; otherwise run it on the server first.
+      let res = result?.id === r.id ? liveResult : null;
+      if (!res) {
+        setCsvBusy(r.id);
+        try { res = await liveFetch<LiveResult>(`/reports/${encodeURIComponent(r.id)}/result`); }
+        catch (e) { toast.error(e instanceof Error ? e.message : 'Could not run the report.'); return; }
+        finally { setCsvBusy(null); }
+      }
+      downloadFile(`${slug(r.name)}.csv`, toCsv(wd(r), res.rows, live.portalFields), 'text/csv');
+      toast.success(res.truncated ? `CSV downloaded (first ${res.rows.length} of ${res.total} rows)` : 'CSV downloaded');
+      return;
+    }
+    downloadFile(`${slug(r.name)}.csv`, toCsv(wd(r)), 'text/csv');
     toast.success('CSV downloaded');
   };
-  const duplicate = (r: SetupReport) => {
+  const duplicate = async (r: SetupReport) => {
+    if (live) { await run('/reports', 'POST', { clientId, duplicateOf: r.id }, 'Report duplicated. Scheduling is off on the copy.'); return; }
     const c = { ...r, id: `${r.id}-copy${Date.now()}`, name: `${r.name} (Copy)`, active: false, lastRun: null, lastStatus: 'Draft' as const, schedule: { ...r.schedule, enabled: false } };
     setReports(rs => [c, ...rs]);
     toast.success('Report duplicated. Scheduling is off on the copy.');
   };
   const card = (r: SetupReport) => {
-    const fields = allFields(r.source, r.boards);
+    const fields = allFields(r.source, r.boards, live?.defs, live?.portalFields);
     const Src = SOURCE[r.source];
     const nxt = nextSend(r.schedule, now);
     return (
@@ -142,15 +176,15 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
             <div><dt className="text-muted-foreground">Next send</dt><dd className="mt-0.5 tabular">{nxt ? `in ${countdown(nxt - now)}` : 'Not scheduled'}</dd></div>
             <div className="col-span-2"><dt className="sr-only">Recipients</dt><dd className="flex items-center gap-1.5 truncate text-muted-foreground"><Mail className="h-3.5 w-3.5 shrink-0" /> {r.schedule.recipients.length ? r.schedule.recipients.join(', ') : 'No recipients'}</dd></div>
           </dl>
-          {r.lastStatus === 'Failed' && <p className="mt-2 flex items-center gap-1.5 text-xs text-rose-700"><XCircle className="h-3.5 w-3.5" /> Last send failed: Monday.com timed out. It will try again at the next send.</p>}
+          {r.lastStatus === 'Failed' && <p className="mt-2 flex items-center gap-1.5 text-xs text-rose-700"><XCircle className="h-3.5 w-3.5" /> {live ? 'The last run failed. It will try again at the next send.' : 'Last send failed: Monday.com timed out. It will try again at the next send.'}</p>}
           {!fields.length && <p className="mt-2 text-xs text-amber-800">No fields available for this source.</p>}
         </div>
         <div className="flex flex-wrap items-center gap-1 border-t px-4 py-2.5">
           <Button size="sm" onClick={() => runNow(r)} disabled={running === r.id}>{running === r.id ? <Loader className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />} Run now</Button>
-          <Button size="sm" variant="outline" onClick={() => csv(r)}><Download className="h-3.5 w-3.5" /> CSV</Button>
+          <Button size="sm" variant="outline" onClick={() => csv(r)} disabled={csvBusy === r.id}>{csvBusy === r.id ? <Loader className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />} CSV</Button>
           <Button size="sm" variant="ghost" onClick={() => openBuilder(clientId, r.id)}><Pencil className="h-3.5 w-3.5" /> Edit</Button>
           <div className="ml-auto flex items-center gap-1">
-            <Switch checked={r.active} aria-label={r.active ? 'Deactivate report' : 'Activate report'} onCheckedChange={v => { setReports(rs => rs.map(x => (x.id === r.id ? { ...x, active: v } : x))); toast.success(v ? 'Report activated' : 'Report deactivated'); }} />
+            <Switch checked={r.active} aria-label={r.active ? 'Deactivate report' : 'Activate report'} onCheckedChange={v => { if (live) { run(`/reports/${encodeURIComponent(r.id)}`, 'PATCH', { active: v }, v ? 'Report activated' : 'Report deactivated'); return; } setReports(rs => rs.map(x => (x.id === r.id ? { ...x, active: v } : x))); toast.success(v ? 'Report activated' : 'Report deactivated'); }} />
             <DropdownMenu>
               <DropdownMenuTrigger asChild><Button size="icon" variant="ghost" className="h-8 w-8" aria-label="More actions"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -204,7 +238,10 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
     );
   };
 
-  const rc = result ? chartData(result) : null;
+  const rc = result ? (live ? liveResult?.chart ?? null : chartData(wd(result))) : null;
+  const resultFields = result ? allFields(result.source, result.boards, live?.defs, live?.portalFields) : [];
+  const resultRows = result ? (live ? liveResult?.rows ?? [] : reportRows(wd(result))) : [];
+  const resultTotal = live ? liveResult?.total ?? 0 : resultRows.length;
 
   return (
     <div>
@@ -224,18 +261,18 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
       </PageHeader>
 
       {mode === 'tracking' ? (
-        <Tracking onOpen={(pid, id) => openBuilder(pid, id)} />
+        <Tracking live={!!live} onOpen={(pid, id) => openBuilder(pid, id)} />
       ) : (
         <>
           {isAdmin && (
             <div className="mb-6 flex flex-wrap items-center gap-3">
-              <PracticePicker value={clientId} onChange={v => { setClientId(v); setTab('all'); }} placeholder="Choose a practice to manage reports…" />
+              <PracticePicker value={clientId} practices={live?.practices} onChange={v => { setClientId(v); setTab('all'); }} placeholder="Choose a practice to manage reports…" />
               {!clientId && <span className="text-sm text-muted-foreground">Reports belong to a practice. Choose one to see and build its reports.</span>}
             </div>
           )}
 
           {!clientId ? (
-            <EmptyState icon={FileText} title="Choose a practice" description="Pick a practice above, or open Report tracking to see every report across practices." action={<Button variant="outline" onClick={() => setClientId('c1')}>Open {PRACTICES[0].name}</Button>} />
+            <EmptyState icon={FileText} title="Choose a practice" description="Pick a practice above, or open Report tracking to see every report across practices." action={(() => { const first = (live?.practices ?? PRACTICES)[0]; return first ? <Button variant="outline" onClick={() => setClientId(first.id)}>Open {first.name}</Button> : undefined; })()} />
           ) : (
             <>
               <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">
@@ -276,12 +313,13 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
         </>
       )}
 
-      <Dialog open={!!result} onOpenChange={o => !o && setResult(null)}>
+      <Dialog open={!!result} onOpenChange={o => { if (!o) { setResult(null); setLiveResult(null); } }}>
         <DialogContent className="max-w-4xl">
           <DialogHeader>
             <DialogTitle>{result?.name}</DialogTitle>
             <DialogDescription>
-              <span className="tabular">{result ? reportRows(result).length : 0}</span> total records{result?.type === 'chart' && rc ? ` | Grouped by: ${rc.groupLabel} | Values: ${rc.valueLabel}` : ''}
+              <span className="tabular">{resultTotal}</span> total records{result?.type === 'chart' && rc ? ` | Grouped by: ${rc.groupLabel} | Values: ${rc.valueLabel}` : ''}
+              {live && result?.type !== 'chart' && resultTotal > 50 && <span className="mt-1 block text-xs text-muted-foreground">Showing the first 50 rows. The CSV has all of them.</span>}
             </DialogDescription>
           </DialogHeader>
           {result && (result.type === 'chart' && rc ? (
@@ -290,11 +328,11 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
             <div className="max-h-[50vh] overflow-auto rounded-lg border">
               <table className="w-full text-sm">
                 <thead className="sticky top-0 bg-slate-50 text-xs text-slate-600">
-                  <tr>{result.fields.map(f => <th key={f.key} className="whitespace-nowrap px-3 py-2 text-left font-semibold">{f.rename || allFields(result.source, result.boards).find(x => x.key === f.key)?.label}</th>)}</tr>
+                  <tr>{result.fields.map(f => <th key={f.key} className="whitespace-nowrap px-3 py-2 text-left font-semibold">{f.rename || resultFields.find(x => x.key === f.key)?.label || f.key}</th>)}</tr>
                 </thead>
                 <tbody>
-                  {reportRows(result).slice(0, 50).map(row => (
-                    <tr key={row.id} className="border-t">{result.fields.map(f => <td key={f.key} className="whitespace-nowrap px-3 py-1.5 tabular">{(() => { const def = allFields(result.source, result.boards).find(x => x.key === f.key); return cellOut(row[f.key], def?.type, def?.label); })()}</td>)}</tr>
+                  {resultRows.slice(0, 50).map(row => (
+                    <tr key={row.id} className="border-t">{result.fields.map(f => <td key={f.key} className="whitespace-nowrap px-3 py-1.5 tabular">{(() => { const def = resultFields.find(x => x.key === f.key); return cellOut(row[f.key], def?.type, def?.label, def?.money); })()}</td>)}</tr>
                   ))}
                 </tbody>
               </table>
@@ -302,27 +340,39 @@ export function CustomReportsPage({ role }: { role: 'admin' | 'medical' }) {
           ))}
           <DialogFooter>
             <Button variant="outline" onClick={() => result && csv(result)}><Download className="h-4 w-4" /> Download CSV</Button>
-            <Button variant="ghost" onClick={() => setResult(null)}>Close</Button>
+            <Button variant="ghost" onClick={() => { setResult(null); setLiveResult(null); }}>Close</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       <ConfirmDelete open={!!toDelete} onOpenChange={o => !o && setToDelete(null)} title={`Delete "${toDelete?.name}"?`}
         description={toDelete?.schedule.enabled ? `Scheduled emails to ${toDelete.schedule.recipients.length} recipients stop. Run history is kept for 90 days.` : 'This cannot be undone.'}
-        confirmLabel="Delete report" onConfirm={() => { setReports(rs => rs.filter(x => x.id !== toDelete!.id)); toast.success('Report deleted'); setToDelete(null); }} />
+        confirmLabel="Delete report" onConfirm={() => {
+          const d = toDelete!;
+          setToDelete(null);
+          if (live) { run(`/reports/${encodeURIComponent(d.id)}`, 'DELETE', undefined, 'Report deleted'); return; }
+          setReports(rs => rs.filter(x => x.id !== d.id)); toast.success('Report deleted');
+        }} />
     </div>
   );
 }
 
 type TrackRow = ReturnType<typeof allReports>[number];
 
-function Tracking({ onOpen }: { onOpen: (practiceId: string, id: string) => void }) {
+function Tracking({ onOpen, live }: { onOpen: (practiceId: string, id: string) => void; live?: boolean }) {
   const [rows, setRows] = React.useState<TrackRow[]>([]);
   const [loading, setLoading] = React.useState(true);
   const load = React.useCallback(() => {
     setLoading(true);
+    if (live) {
+      liveFetch<{ rows: TrackRow[] }>('/reports')
+        .then(r => setRows(r.rows))
+        .catch(e => toast.error(e instanceof Error ? e.message : 'Could not load reports.'))
+        .finally(() => setLoading(false));
+      return;
+    }
     setTimeout(() => { setRows(allReports()); setLoading(false); }, 400);
-  }, []);
+  }, [live]);
   React.useEffect(load, [load]);
   const cols: ColumnDef<TrackRow, any>[] = [
     { accessorKey: 'name', header: 'Report', meta: { title: 'Report' }, cell: ({ row }) => <span className="font-medium">{row.original.name}</span> },

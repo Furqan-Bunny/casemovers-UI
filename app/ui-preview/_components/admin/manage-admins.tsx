@@ -24,6 +24,8 @@ import { P } from '../../_mock/nav';
 import { Avatar, Field, PasswordChecklist, PasswordInput, StatusBadge, passwordOk, useConfirm } from './shared';
 
 import { Loader } from '@/components/ui/loader';
+import { useRouter } from 'next/navigation';
+import { useLiveAction } from '../live-api';
 const LABEL = Object.fromEntries(ADMIN_PAGE_CATALOG.flatMap(g => g.pages.map(p => [p.key, p.label])));
 
 function accessSummary(a: PreviewAdmin) {
@@ -89,8 +91,11 @@ function PermissionsPicker({ full, setFull, perms, setPerms }: { full: boolean; 
 
 /* ---------- Page ---------- */
 
-export function ManageAdmins() {
-  const [admins, setAdmins] = React.useState<PreviewAdmin[]>(ADMINS);
+export function ManageAdmins({ live }: { live?: { admins: PreviewAdmin[] } }) {
+  const [admins, setAdmins] = React.useState<PreviewAdmin[]>(live?.admins ?? ADMINS);
+  React.useEffect(() => { if (live) setAdmins(live.admins); }, [live]);
+  const run = useLiveAction();
+  const router = useRouter();
   const [createOpen, setCreateOpen] = React.useState(false);
   const [resetFor, setResetFor] = React.useState<PreviewAdmin | null>(null);
   const [accessFor, setAccessFor] = React.useState<PreviewAdmin | null>(null);
@@ -106,6 +111,11 @@ export function ManageAdmins() {
       confirmLabel: a.active ? 'Disable' : 'Enable',
       destructive: a.active,
       onConfirm: () => {
+        if (live) {
+          void run<{ sessionsEnded: number }>(`/admins/${encodeURIComponent(a.id)}`, 'PATCH', { active: !a.active },
+            r => (a.active ? `${a.name} disabled. ${r.sessionsEnded} active session${r.sessionsEnded === 1 ? ' was' : 's were'} ended.` : `${a.name} enabled`));
+          return;
+        }
         patch(a.id, { active: !a.active });
         toast.success(a.active ? `${a.name} disabled. ${sessionsFor(a)} active session${sessionsFor(a) > 1 ? 's were' : ' was'} ended (preview).` : `${a.name} enabled (preview)`);
       },
@@ -118,6 +128,11 @@ export function ManageAdmins() {
       confirmLabel: 'Delete admin',
       destructive: true,
       onConfirm: () => {
+        if (live) {
+          void run<{ sessionsEnded: number }>(`/admins/${encodeURIComponent(a.id)}`, 'DELETE', undefined,
+            r => `${a.name} deleted. ${r.sessionsEnded} session${r.sessionsEnded === 1 ? '' : 's'} ended.`);
+          return;
+        }
         setAdmins(as => as.filter(x => x.id !== a.id));
         toast.success(`${a.name} deleted. ${sessionsFor(a)} session${sessionsFor(a) > 1 ? 's' : ''} ended (preview).`);
       },
@@ -219,7 +234,7 @@ export function ManageAdmins() {
         description="Admin accounts and the pages each one can open. Only the primary admin can see this page."
         actions={
           <>
-            <Button variant="outline" disabled={refreshing} onClick={() => { setRefreshing(true); setTimeout(() => setRefreshing(false), 700); }}>
+            <Button variant="outline" disabled={refreshing} onClick={() => { setRefreshing(true); if (live) router.refresh(); setTimeout(() => setRefreshing(false), 700); }}>
               {refreshing ? <Loader className="h-4 w-4" /> : <RefreshCw className="h-4 w-4" />} Refresh
             </Button>
             <Button onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" /> Create admin</Button>
@@ -252,24 +267,46 @@ export function ManageAdmins() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         existing={admins.map(a => a.email)}
-        onCreate={a => { setAdmins(as => [...as, a]); setCreateOpen(false); toast.success(`${a.name} created. They can sign in now (preview).`); }}
+        onCreate={async (a, pw, forceMfa) => {
+          if (live) {
+            const r = await run('/admins', 'POST', { email: a.email, name: a.name, password: pw, role: a.role, fullAccess: a.fullAccess, permissions: a.permissions, forceMfa }, `${a.name} created. They can sign in now.`);
+            if (r) setCreateOpen(false);
+            return;
+          }
+          setAdmins(as => [...as, a]); setCreateOpen(false); toast.success(`${a.name} created. They can sign in now (preview).`);
+        }}
       />
       <ResetPasswordDialog
         admin={resetFor}
         onClose={() => setResetFor(null)}
-        onDone={a => { setResetFor(null); toast.success(`Password reset for ${a.email}. ${sessionsFor(a)} session${sessionsFor(a) > 1 ? 's were' : ' was'} ended (preview).`); }}
+        onDone={async (a, pw) => {
+          if (live) {
+            const r = await run<{ sessionsEnded: number }>(`/admins/${encodeURIComponent(a.id)}`, 'PATCH', { password: pw },
+              x => `Password reset for ${a.email}. ${x.sessionsEnded} session${x.sessionsEnded === 1 ? ' was' : 's were'} ended.`);
+            if (r) setResetFor(null);
+            return;
+          }
+          setResetFor(null); toast.success(`Password reset for ${a.email}. ${sessionsFor(a)} session${sessionsFor(a) > 1 ? 's were' : ' was'} ended (preview).`);
+        }}
       />
       <EditAccessDialog
         admin={accessFor}
         onClose={() => setAccessFor(null)}
-        onSave={(full, perms) => { if (accessFor) patch(accessFor.id, { fullAccess: full, permissions: full ? ALL_PERMISSIONS : perms }); setAccessFor(null); toast.success('Saved (preview)'); }}
+        onSave={async (full, perms) => {
+          if (live && accessFor) {
+            const r = await run(`/admins/${encodeURIComponent(accessFor.id)}`, 'PATCH', { fullAccess: full, permissions: full ? [] : perms }, 'Access saved');
+            if (r) setAccessFor(null);
+            return;
+          }
+          if (accessFor) patch(accessFor.id, { fullAccess: full, permissions: full ? ALL_PERMISSIONS : perms }); setAccessFor(null); toast.success('Saved (preview)');
+        }}
       />
       {confirmNode}
     </div>
   );
 }
 
-function CreateAdminDialog({ open, onOpenChange, onCreate, existing }: { open: boolean; onOpenChange: (o: boolean) => void; onCreate: (a: PreviewAdmin) => void; existing: string[] }) {
+function CreateAdminDialog({ open, onOpenChange, onCreate, existing }: { open: boolean; onOpenChange: (o: boolean) => void; onCreate: (a: PreviewAdmin, password: string, forceMfa: boolean) => void; existing: string[] }) {
   const [email, setEmail] = React.useState('');
   const [name, setName] = React.useState('');
   const [pw, setPw] = React.useState('');
@@ -327,7 +364,7 @@ function CreateAdminDialog({ open, onOpenChange, onCreate, existing }: { open: b
               onCreate({
                 id: `a${Date.now()}`, name: name.trim() || email.split('@')[0], email: email.trim(), role, primary: false, active: true, mfa: false,
                 fullAccess: full, permissions: full ? ALL_PERMISSIONS : perms, lastLogin: null, logins: 0, createdBy: 'Morgan Hale', created: new Date().toISOString(),
-              })
+              }, pw, forceMfa)
             }
           >
             Create admin
@@ -338,7 +375,7 @@ function CreateAdminDialog({ open, onOpenChange, onCreate, existing }: { open: b
   );
 }
 
-function ResetPasswordDialog({ admin, onClose, onDone }: { admin: PreviewAdmin | null; onClose: () => void; onDone: (a: PreviewAdmin) => void }) {
+function ResetPasswordDialog({ admin, onClose, onDone }: { admin: PreviewAdmin | null; onClose: () => void; onDone: (a: PreviewAdmin, password: string) => void }) {
   const [pw, setPw] = React.useState('');
   React.useEffect(() => setPw(''), [admin]);
   return (
@@ -354,7 +391,7 @@ function ResetPasswordDialog({ admin, onClose, onDone }: { admin: PreviewAdmin |
         <PasswordChecklist value={pw} />
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button disabled={!passwordOk(pw)} onClick={() => admin && onDone(admin)}><KeyRound className="h-4 w-4" /> Reset password</Button>
+          <Button disabled={!passwordOk(pw)} onClick={() => admin && onDone(admin, pw)}><KeyRound className="h-4 w-4" /> Reset password</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

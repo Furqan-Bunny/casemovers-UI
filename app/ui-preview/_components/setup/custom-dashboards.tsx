@@ -31,6 +31,8 @@ import {
 } from '../../_mock/setup';
 import { readDashboards, writeDashboards } from '../../_mock/dashboard-store';
 import { ConfirmDelete, Notice, Pager, PracticePicker, SearchBox, SortSelect, downloadFile, slug, usePaged } from './common';
+import { useLiveAction } from '../live-api';
+import type { LiveDashboards } from '@/lib/v2/repo/dashboards';
 
 import { Loader } from '@/components/ui/loader';
 const ROLE_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -48,12 +50,15 @@ function subRoleText(d: SetupDashboard) {
   return '';
 }
 
-export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
+export function CustomDashboardsPage({ role, live }: { role: 'admin' | 'medical'; live?: LiveDashboards }) {
   const isAdmin = role === 'admin';
   const params = useSearchParams();
-  const [clientId, setClientId] = React.useState(isAdmin ? params.get('client') || 'c1' : 'c1');
-  const [list, setList] = React.useState<SetupDashboard[]>([]);
-  const [loading, setLoading] = React.useState(true);
+  const run = useLiveAction();
+  const [clientIdState, setClientIdState] = React.useState(isAdmin ? params.get('client') || 'c1' : 'c1');
+  const clientId = live ? live.clientId : clientIdState;
+  const [list, setList] = React.useState<SetupDashboard[]>(live?.list ?? []);
+  React.useEffect(() => { if (live) setList(live.list); }, [live]);
+  const [loading, setLoading] = React.useState(!live);
   const [tab, setTab] = React.useState(params.get('tab') || 'all');
   const [view, setView] = React.useState<'cards' | 'table'>('cards');
   const [q, setQ] = React.useState('');
@@ -62,11 +67,12 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
   const router = useRouter();
   const [toDelete, setToDelete] = React.useState<SetupDashboard | null>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
-  const boards: BuilderBoard[] = React.useMemo(() => boardsForPractice(clientId), [clientId]);
-  const practice = PRACTICES.find(p => p.id === clientId);
+  const boards: BuilderBoard[] = React.useMemo(() => (live ? live.boards : boardsForPractice(clientId)), [live, clientId]);
+  const practice = (live?.practices ?? PRACTICES).find(p => p.id === clientId);
 
   const loadedFor = React.useRef<string | null>(null);
   const load = React.useCallback((cid: string, announce = false) => {
+    if (live) { router.refresh(); if (announce) toast.success('Boards reloaded'); return; }
     setLoading(true);
     const t = setTimeout(() => {
       setList(readDashboards(cid));
@@ -77,12 +83,17 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
       else if (announce) toast.success(`Loaded ${n} board${n === 1 ? '' : 's'}`);
     }, 450);
     return () => clearTimeout(t);
-  }, []);
-  React.useEffect(() => load(clientId), [clientId, load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live]);
+  React.useEffect(() => { if (!live) return load(clientId); }, [clientId, load, live]);
   // Keep list changes (toggle, duplicate, import, delete) so the builder page sees them.
   React.useEffect(() => {
-    if (!loading && loadedFor.current === clientId) writeDashboards(clientId, list);
-  }, [list, loading, clientId]);
+    if (!live && !loading && loadedFor.current === clientId) writeDashboards(clientId, list);
+  }, [list, loading, clientId, live]);
+  const setClientId = (v: string) => {
+    if (live) router.push(`${P(role, '/custom-dashboards')}?client=${encodeURIComponent(v)}`);
+    else setClientIdState(v);
+  };
 
   // Create and edit open the full-page builder.
   const base = P(role, '/custom-dashboards');
@@ -103,7 +114,7 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
   const sameName = (d: SetupDashboard) => list.filter(o => o.id !== d.id && o.name.trim().toLowerCase() === d.name.trim().toLowerCase()).length;
 
   const rolesPresent = ROLE_OPTIONS.filter(r => list.some(d => d.userRole === r.id));
-  const holders = React.useMemo(() => (isAdmin ? customHolders(clientId) : []), [isAdmin, clientId]);
+  const holders = React.useMemo(() => (live ? live.holders : isAdmin ? customHolders(clientId) : []), [live, isAdmin, clientId]);
 
   const filtered = React.useMemo(() => {
     const s = q.trim().toLowerCase();
@@ -119,17 +130,25 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
   }, [list, tab, status, q, sort]);
   const paged = usePaged(filtered, 6, `${tab}${status}${q}${sort}${clientId}`);
 
-  const toggleActive = (d: SetupDashboard) => {
+  const toggleActive = async (d: SetupDashboard) => {
+    if (live) {
+      await run(`/dashboards/${encodeURIComponent(d.id)}`, 'PATCH', { clientId, active: !d.active }, d.active ? 'Dashboard deactivated' : 'Dashboard activated');
+      return;
+    }
     setList(ls => ls.map(x => (x.id === d.id ? { ...x, active: !x.active } : x)));
     toast.success(d.active ? 'Dashboard deactivated' : 'Dashboard activated');
   };
-  const duplicate = (d: SetupDashboard) => {
+  const duplicate = async (d: SetupDashboard) => {
+    if (live) {
+      await run('/dashboards', 'POST', { clientId, duplicateOf: d.id }, 'Dashboard duplicated. It starts inactive.');
+      return;
+    }
     const copy = { ...d, id: `${d.id}-copy-${Date.now()}`, name: `${d.name} (Copy)`, active: false, usedBy: 0, updated: '2026-12-02', updatedBy: 'Morgan Hale' };
     setList(ls => [copy, ...ls]);
     toast.success('Dashboard duplicated. It starts inactive.');
   };
   const exportJson = (d: SetupDashboard, clean: boolean) => {
-    const data = toFormData(d, boards);
+    const data = live?.forms[d.id] ?? toFormData(d, boards);
     const payload = clean
       ? { name: data.name, description: data.description, userRole: data.userRole, subRole: data.subRole, boards: data.selectedBoards.map((id: string) => ({ board: boards.find(b => b.id === id)?.name, columns: data.boardConfigs[id] })), widgets: data.widgetsConfig.widgets.map((w: any) => ({ title: w.title, type: w.type, board: w.boardSlug })) }
       : { version: 1, exportedAt: new Date().toISOString(), practice: practice?.name, config: data };
@@ -144,6 +163,11 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
       const ids: string[] = (cfg.selectedBoards || []).filter((id: string) => boards.some(b => b.id === id));
       const dropped = (cfg.selectedBoards || []).length - ids.length;
       if (dropped > 0) toast.warning(`${dropped} board${dropped === 1 ? '' : 's'} in the file are not on this practice and were skipped.`);
+      if (live) {
+        const form = { ...cfg, name: `${cfg.name} (Imported)`, selectedBoards: ids };
+        await run('/dashboards', 'POST', { clientId, form, active: false }, 'Dashboard imported. Review it, then activate when ready.');
+        return;
+      }
       const d: SetupDashboard = {
         id: `imp-${Date.now()}`, name: `${cfg.name} (Imported)`, description: cfg.description || '', userRole: cfg.userRole || 'internal_user', subRole: cfg.subRole || null, customSubRole: cfg.customSubRole || null,
         boardIds: ids, widgets: cfg.widgetsConfig?.widgets?.length || 0, active: false, updated: '2026-12-02', updatedBy: 'Morgan Hale', practiceId: clientId, usedBy: 0,
@@ -240,7 +264,7 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
       >
         {isAdmin && (
           <div className="mt-4 flex flex-wrap items-center gap-3">
-            <PracticePicker value={clientId} onChange={v => { setClientId(v); setTab('all'); }} />
+            <PracticePicker value={clientId} practices={live?.practices} onChange={v => { setClientId(v); setTab('all'); }} />
             {!loading && <span className="text-xs text-muted-foreground">{boards.length} board{boards.length === 1 ? '' : 's'} available from Monday.com</span>}
           </div>
         )}
@@ -374,7 +398,12 @@ export function CustomDashboardsPage({ role }: { role: 'admin' | 'medical' }) {
         title={`Delete "${toDelete?.name}"?`}
         description={<>{isAdmin && toDelete && toDelete.usedBy > 0 ? `${toDelete.usedBy} people use this dashboard. They will fall back to other dashboards for their role. ` : ''}This cannot be undone. Export it first if you may need it again.</>}
         confirmLabel="Delete dashboard"
-        onConfirm={() => { setList(ls => ls.filter(x => x.id !== toDelete!.id)); toast.success('Dashboard deleted'); setToDelete(null); }}
+        onConfirm={async () => {
+          const d = toDelete!;
+          setToDelete(null);
+          if (live) { await run(`/dashboards/${encodeURIComponent(d.id)}?client=${encodeURIComponent(clientId)}`, 'DELETE', undefined, 'Dashboard deleted'); return; }
+          setList(ls => ls.filter(x => x.id !== d.id)); toast.success('Dashboard deleted');
+        }}
       />
     </div>
   );

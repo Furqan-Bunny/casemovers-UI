@@ -19,6 +19,9 @@ import { COMMON_LANGUAGES } from '@/types/intake';
 import { ChartCard, TrendArea, Bars } from '../charts';
 import { INTAKE_FORMS, PRACTICES, fmtDate, seeded } from '../../_mock/data';
 import { P } from '../../_mock/nav';
+import { defaultIntakePages } from '../../_mock/setup';
+import { useLiveAction } from '../live-api';
+import type { LiveIntakeList } from '@/lib/v2/repo/intake';
 
 interface Row {
   id: string;
@@ -35,9 +38,10 @@ interface Row {
 
 const WEEKS = ['Sep 22', 'Sep 29', 'Oct 6', 'Oct 13', 'Oct 20', 'Oct 27', 'Nov 3', 'Nov 10', 'Nov 17', 'Nov 24'];
 
-export function IntakeFormsList() {
+export function IntakeFormsList({ live }: { live?: LiveIntakeList }) {
   const router = useRouter();
-  const [rows, setRows] = React.useState<Row[]>(() =>
+  const run = useLiveAction();
+  const [rows, setRows] = React.useState<Row[]>(() => live ? live.rows : 
     PRACTICES.map(p => {
       const f = INTAKE_FORMS.find(x => x.practiceId === p.id);
       return {
@@ -54,18 +58,29 @@ export function IntakeFormsList() {
       };
     })
   );
+  React.useEffect(() => { if (live) setRows(live.rows); }, [live]);
   const [tile, setTile] = React.useState<'all' | 'custom' | 'default' | 'sms'>('all');
   const [copyTo, setCopyTo] = React.useState<Row | null>(null);
   const [copyFrom, setCopyFrom] = React.useState('');
 
-  const setSms = (ids: string[], on: boolean) => {
+  const setSms = async (ids: string[], on: boolean) => {
+    if (live) {
+      if (!ids.length) return;
+      await run(`/intake/${encodeURIComponent(ids[0])}`, 'PATCH', { sms: on, clientIds: ids },
+        ids.length === 1 ? `Intake SMS ${on ? 'enabled' : 'disabled'} for this practice` : `Intake SMS ${on ? 'enabled' : 'disabled'} for ${ids.length} practices`);
+      return;
+    }
     setRows(rs => rs.map(r => (ids.includes(r.id) ? { ...r, sms: on } : r)));
     toast.success(ids.length === 1 ? `Intake SMS ${on ? 'enabled' : 'disabled'} for this practice` : `Intake SMS ${on ? 'enabled' : 'disabled'} for ${ids.length} practices`);
   };
 
   const shown = rows.filter(r => tile === 'all' || (tile === 'custom' ? r.status === 'Custom form' : tile === 'default' ? r.status === 'Default form' : r.sms));
 
-  const trend = WEEKS.map((w, i) => {
+  const trend = live ? live.weeks.map((w, i) => {
+    const o: any = { label: w };
+    rows.filter(r => r.status === 'Custom form').forEach(r => { o[r.id] = live.weekly[r.id]?.[i] ?? 0; });
+    return o;
+  }) : WEEKS.map((w, i) => {
     const o: any = { label: w };
     rows.filter(r => r.status === 'Custom form').forEach((r, k) => { o[r.id] = Math.round((r.submissions / 4) * (0.7 + seeded(i * 7 + k * 13) * 0.6)); });
     return o;
@@ -193,7 +208,16 @@ export function IntakeFormsList() {
           </Select>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCopyTo(null)}>Cancel</Button>
-            <Button disabled={!copyFrom} onClick={() => {
+            <Button disabled={!copyFrom} onClick={async () => {
+              if (live) {
+                const to = copyTo!;
+                const body = copyFrom === 'default'
+                  ? { form: { formName: 'New patient intake', active: true, defaultLanguage: 'en', languages: ['en', 'es'], pages: defaultIntakePages(0) } }
+                  : { copyFrom };
+                const ok = await run(`/intake/${encodeURIComponent(to.id)}`, 'PUT', body, `Form copied to ${to.name}.`);
+                if (ok) setCopyTo(null);
+                return;
+              }
               const src = rows.find(r => r.id === copyFrom);
               setRows(rs => rs.map(r => (r.id === copyTo!.id ? { ...r, status: 'Custom form', questions: src?.questions ?? 14, languages: src?.languages ?? r.languages, updated: '2026-12-02' } : r)));
               toast.success('Saved (preview)', { description: `Form copied to ${copyTo!.name}.` });

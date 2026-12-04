@@ -427,7 +427,8 @@ export const DashboardFormModal: React.FC<DashboardFormModalProps> = ({
   // Fetch the selectable VALUES (linked board item names) for a board_relation filter column.
   // The /api/admin and /api/medical contexts expose the board-items endpoint; in other
   // contexts (e.g. /api/company-admin) the UI gracefully falls back to a free-text input.
-  const RELATION_VALUE_CONTEXTS = ['/api/admin', '/api/medical'];
+  // '/api/preview-data/columns' = the new UI's live mode (items from the synced copy in AWS).
+  const RELATION_VALUE_CONTEXTS = ['/api/admin', '/api/medical', '/api/preview-data/columns'];
   const fetchRelationValues = useCallback(async (linkedBoardId: string) => {
     if (!clientId || !linkedBoardId || !RELATION_VALUE_CONTEXTS.includes(apiBasePath)) return;
     // Skip if already loaded or in-flight

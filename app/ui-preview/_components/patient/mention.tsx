@@ -16,6 +16,7 @@ export function MentionComposer({
   autoFocus,
   rows = 3,
   extraPeople = [],
+  people: peopleOverride,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -24,14 +25,17 @@ export function MentionComposer({
   autoFocus?: boolean;
   rows?: number;
   extraPeople?: { id: string; name: string; role: string }[];
+  /** Live mode: the real people who can be mentioned (replaces the sample list). */
+  people?: { id: string; name: string; role: string }[];
 }) {
   const ref = React.useRef<HTMLTextAreaElement>(null);
   const [query, setQuery] = React.useState<string | null>(null);
   const [active, setActive] = React.useState(0);
   const people = React.useMemo(() => {
-    const all = [...MENTION_USERS, ...extraPeople.filter(e => !MENTION_USERS.some(m => m.name === e.name))];
+    const known = peopleOverride ?? MENTION_USERS;
+    const all = [...known, ...extraPeople.filter(e => !known.some(m => m.name === e.name))];
     return query === null ? [] : all.filter(p => p.name.toLowerCase().includes(query.toLowerCase())).slice(0, 6);
-  }, [query, extraPeople]);
+  }, [query, extraPeople, peopleOverride]);
 
   const detect = (text: string, caret: number) => {
     const m = /(^|\s)@([\w.]*)$/.exec(text.slice(0, caret));

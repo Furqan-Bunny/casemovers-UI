@@ -11,11 +11,12 @@ import { COMMON_LANGUAGES } from '@/types/intake';
 import { PRACTICES } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { Q_TYPES } from '../../_mock/setup';
-import { PhonePreview, initialState, readIntakeDraft, type FormState } from './intake-builder';
+import { PhonePreview, initialState, liveSavedForm, readIntakeDraft, readLiveIntakeDraft, type FormState } from './intake-builder';
+import type { LiveIntakeForm } from '@/lib/v2/repo/intake';
 
 /** Full-page patient view of an intake form, including unsaved builder changes. */
-export function IntakePreviewPage({ role, clientId }: { role: 'admin' | 'medical'; clientId: string }) {
-  const practice = PRACTICES.find(p => p.id === clientId)!;
+export function IntakePreviewPage({ role, clientId, live }: { role: 'admin' | 'medical'; clientId: string; live?: LiveIntakeForm }) {
+  const practice = live ? { name: live.practice } : PRACTICES.find(p => p.id === clientId)!;
   const builderHref = role === 'admin' ? P('admin', `/intake-forms/${clientId}`) : P('medical', '/intake-forms');
   const [form, setForm] = React.useState<FormState | null>(null);
   const [unsaved, setUnsaved] = React.useState(false);
@@ -25,12 +26,20 @@ export function IntakePreviewPage({ role, clientId }: { role: 'admin' | 'medical
   const [current, setCurrent] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    if (live) {
+      const d = readLiveIntakeDraft(live);
+      const f = d?.form ?? liveSavedForm(live);
+      setForm(f);
+      setLang(f.defaultLanguage);
+      setUnsaved(!!d && JSON.stringify(d.form) !== JSON.stringify(d.saved));
+      return;
+    }
     const d = readIntakeDraft(clientId);
     const f = d?.form ?? initialState(clientId);
     setForm(f);
     setLang(f.defaultLanguage);
     setUnsaved(!!d && JSON.stringify(d.form) !== JSON.stringify(d.saved));
-  }, [clientId]);
+  }, [clientId, live]);
 
   if (!form) return null;
   const totalQ = form.pages.reduce((a, p) => a + p.questions.length, 0);

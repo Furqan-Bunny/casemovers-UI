@@ -26,11 +26,13 @@ import { DashboardLivePreview } from '@/components/admin/dashboard-live-preview'
 import { USERS, fmtDate, fmtDateTime } from '../../_mock/data';
 import { P } from '../../_mock/nav';
 import { DIR_COMPANIES, DIR_USERS, EXTENSION_CONFIGS, SETTINGS_BOARDS, type DirCompany, type DirUser } from '../../_mock/users';
-import { ConfirmDialog, CopyDashboardPicker, UserAvatar, type ConfirmState } from './dialogs';
+import { ConfirmDialog, CopyDashboardPicker, DashboardSourcesContext, UserAvatar, type ConfirmState, type DashboardSource } from './dialogs';
 import { StatusBadge } from './users-directory';
 import {
-  boardMeta, newBoard, sampleBoards, sampleState, toPreviewForm, toSavedConfig, type BoardState, type SettingsState,
+  boardList, boardMeta, fromPortalConfig, newBoard, sampleBoards, sampleState, setBoardRegistry, toPortalConfig, toPreviewForm, toSavedConfig,
+  type BoardState, type RegBoard, type SettingsState,
 } from './settings-model';
+import { liveFetch, useLiveAction } from '../live-api';
 import { BoardsEditor, securitySummary, type BoardTab } from './settings-boards';
 import { OverviewBody, TimelineBody, UpdatesBody, WidgetsBody } from './settings-features';
 import { Note } from './settings-shared';
@@ -56,6 +58,19 @@ interface Subject {
   co?: DirCompany;
 }
 
+/** Live mode (AWS database): the subject, its saved custom_dashboard_config and the practice's boards. */
+export interface LiveSettings {
+  type: 'internal' | 'external' | 'attorney' | 'company' | 'template';
+  subject: Subject;
+  config: Record<string, any> | null;
+  roleDefault: { name: string; config: Record<string, any> } | null;
+  companyDashboard: { name: string | null; companyId: string } | null;
+  boards: RegBoard[];
+  extension: null | { access: boolean; selected: string[]; first: string; lastSignIn: string | null; lastCheck: string | null; applied: Record<string, number>; configs: { id: string; name: string; description: string; version: number; active: boolean }[] };
+  linked: { id: string; type: string; name: string; practice: string }[];
+  sources: DashboardSource[];
+}
+
 function resolveSubject(scope: Scope, id: string): Subject | null {
   if (id === 'lawFirm') return scope === 'admin' ? { id, name: 'Law Firm Template', email: '', kind: 'template', role: 'Template', status: 'Active', practices: [] } : null;
   const co = DIR_COMPANIES.find(c => c.id === id);
@@ -77,15 +92,18 @@ function initialState(s: Subject): SettingsState {
   return sampleState('default', []);
 }
 
-const ROLE_DEFAULT = () => sampleBoards('lite');
 
-export function UserSettings({ scope, userId, type }: { scope: Scope; userId: string; type?: string }) {
-  const subject = React.useMemo(() => resolveSubject(scope, userId), [scope, userId]);
-  const [ready, setReady] = React.useState(false);
+export function UserSettings({ scope, userId, type, live }: { scope: Scope; userId: string; type?: string; live?: LiveSettings | { notFound: true } }) {
+  const liveData = live && !('notFound' in live) ? live : undefined;
+  // Register the practice's real boards before the editor renders (mock mode uses the sample boards).
+  React.useMemo(() => setBoardRegistry(liveData ? liveData.boards : null), [liveData]);
+  const subject = React.useMemo(() => (live ? liveData?.subject ?? null : resolveSubject(scope, userId)), [live, liveData, scope, userId]);
+  const [ready, setReady] = React.useState(!!live);
   React.useEffect(() => {
+    if (live) return;
     const t = setTimeout(() => setReady(true), 350);
     return () => clearTimeout(t);
-  }, []);
+  }, [live]);
   if (!ready) {
     return (
       <div className="space-y-4">
@@ -105,14 +123,19 @@ export function UserSettings({ scope, userId, type }: { scope: Scope; userId: st
       />
     );
   }
-  return <Editor scope={scope} subject={subject} />;
+  return (
+    <DashboardSourcesContext.Provider value={liveData?.sources ?? null}>
+      <Editor key={liveData ? JSON.stringify([liveData.subject.id, liveData.config]) : subject.id} scope={scope} subject={subject} live={liveData} />
+    </DashboardSourcesContext.Provider>
+  );
 }
 
-function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
+function Editor({ scope, subject, live }: { scope: Scope; subject: Subject; live?: LiveSettings }) {
   const router = useRouter();
+  const run = useLiveAction();
   const isAdmin = scope === 'admin';
   const isTemplate = subject.kind === 'template';
-  const [state, setState] = React.useState<SettingsState>(() => initialState(subject));
+  const [state, setState] = React.useState<SettingsState>(() => (live ? fromPortalConfig(live.config) : initialState(subject)));
   const [saved, setSaved] = React.useState<SettingsState>(state);
   const [saving, setSaving] = React.useState(false);
   const [sync, setSync] = React.useState<null | { members: { name: string; practice: string }[] }>(null);
@@ -126,6 +149,8 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
   const [wide, setWide] = React.useState(false);
   const [sheet, setSheet] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
+  const ROLE_DEFAULT = React.useCallback(() => (live ? fromPortalConfig(live.roleDefault?.config).boards : sampleBoards('lite')), [live]);
+  const settingsPath = `/users/${encodeURIComponent(subject.id)}/settings`;
 
   React.useEffect(() => {
     const mq = window.matchMedia('(min-width: 1536px)');
@@ -175,19 +200,30 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
         : subject.kind === 'internal'
           ? { userRole: mpa ? 'medical' : 'internal_user' }
           : { userRole: 'external_user', subRole: subject.role === 'Provider' ? 'provider' : 'non-provider' };
-  const previewState = editorOn ? state : state.mode === 'template' ? sampleState('custom', sampleBoards('full')) : sampleState('default', ROLE_DEFAULT());
+  const previewState = editorOn ? state : state.mode === 'template' ? (live ? state : sampleState('custom', sampleBoards('full'))) : live ? fromPortalConfig(live.roleDefault?.config) : sampleState('default', ROLE_DEFAULT());
   const formData = React.useMemo(() => toPreviewForm(previewState, previewRole), [previewState, previewRole.userRole, previewRole.subRole]); // eslint-disable-line react-hooks/exhaustive-deps
-  const previewBoards = React.useMemo(() => SETTINGS_BOARDS.map(x => ({ id: x.id, name: x.name, boardSlug: x.id, columns: x.columns.map(c => ({ id: c.id, name: c.title, type: c.type })) })), []);
+  const previewBoards = React.useMemo(() => boardList().map(x => ({ id: x.id, name: x.name, boardSlug: x.id, columns: x.columns.map(c => ({ id: c.id, name: c.title, type: c.type })) })), [live]); // eslint-disable-line react-hooks/exhaustive-deps
   const roleLabel = isTemplate ? 'every linked law firm' : subject.name;
 
   /* ---------- save ---------- */
   const syncMembers = (): { name: string; practice: string }[] => {
     if (isTemplate || !editorOn || state.independent) return [];
+    if (live) return state.mode === 'copy' ? [] : live.linked.map(l => ({ name: l.name, practice: l.practice }));
     const src = state.mode === 'copy' ? state.copiedFrom?.name : subject.name;
     if (!src) return [];
     return DIR_USERS.filter(u => u.copiedFrom === src && u.id !== subject.id && !u.independent).slice(0, 8).map(u => ({ name: u.name, practice: u.practices[0] }));
   };
+  const saveLive = async (syncLinked: boolean) => {
+    const config = toPortalConfig(state, { companyDocId: subject.kind === 'company' ? subject.id : undefined });
+    const r = await run<{ synced: number }>(settingsPath, 'PUT', { type: live!.type, config, syncLinked }, out => (out.synced ? `Saved. Synced dashboard to ${out.synced} user${out.synced === 1 ? '' : 's'}.` : 'Saved'));
+    setSaving(false);
+    setSyncing(null);
+    if (!r) return;
+    setSaved(state);
+    setSync(null);
+  };
   const commit = (syncCount?: number) => {
+    if (live) { saveLive(!!syncCount); return; }
     setSaved(state);
     setSync(null);
     setSyncing(null);
@@ -198,6 +234,12 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
       toast.warning('A row filter is incomplete', { description: 'Check Row access. Incomplete filters show every row.' });
     }
     setSaving(true);
+    if (live) {
+      const members = syncMembers();
+      if (members.length) { setSaving(false); setSync({ members }); }
+      else saveLive(false);
+      return;
+    }
     setTimeout(() => {
       setSaving(false);
       const members = syncMembers();
@@ -233,7 +275,7 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
     const warnings: string[] = [];
     const next: BoardState[] = [];
     json.boards.forEach((jb: any) => {
-      if (!SETTINGS_BOARDS.some(x => x.id === jb.boardId)) return warnings.push(`Board "${jb.boardName || jb.boardId}" is not on this practice and was skipped.`);
+      if (!boardList().some(x => x.id === jb.boardId)) return warnings.push(`Board "${jb.boardName || jb.boardId}" is not on this practice and was skipped.`);
       const nb = newBoard(jb.boardId, (jb.visibleColumns || []).filter((c: string) => boardMeta(jb.boardId).columns.some(m => m.id === c)));
       const has = (k: string, id: string) => (jb[k] || []).includes(id);
       next.push({
@@ -276,16 +318,40 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
   }, [editorOn, isCompanyAdmin, boards.length, filtered, state.overview.sections.length, state.widgets.items.length, isAdmin, subject.kind]);
 
   /* ---------- sections ---------- */
+  const companyHref = live?.companyDashboard ? P('admin', `/users/${encodeURIComponent(live.companyDashboard.companyId)}/settings?type=company`) : P('admin', `/users/co1/settings?type=company`);
   const effective = (() => {
     if (isTemplate) return null;
-    if (isCompanyAdmin) return { name: `${subject.company} dashboard`, source: `Inherited from the company ${subject.company}`, boards: ['Patients', 'Billing', 'Funding batches'], unused: true, href: P('admin', `/users/co1/settings?type=company`) };
-    if (state.mode === 'template') return { name: 'Law Firm Template', source: 'Linked to the Law Firm Template', boards: ['Patients', 'Appointments', 'Billing'], href: P('admin', '/users/lawFirm/settings?type=template') };
+    if (isCompanyAdmin) return { name: live?.companyDashboard?.name || `${subject.company} dashboard`, source: `Inherited from the company ${subject.company}`, boards: live ? [] : ['Patients', 'Billing', 'Funding batches'], unused: live ? !!live.config?.enabled : true, href: companyHref };
+    if (state.mode === 'template') return { name: 'Law Firm Template', source: 'Linked to the Law Firm Template', boards: live ? [] : ['Patients', 'Appointments', 'Billing'], href: P('admin', '/users/lawFirm/settings?type=template') };
     if (editorOn) return { name: state.customName || (state.copiedFrom && !state.independent ? `Copied from ${state.copiedFrom.name}` : 'Custom'), source: 'Their own custom dashboard, set on this page', boards: enabledBoards.map(b => b.label || boardMeta(b.id).name), href: '#boards' };
+    if (live) {
+      if (subject.kind === 'external' && live.companyDashboard?.name) return { name: live.companyDashboard.name, source: `Inherited from the company ${subject.company}`, boards: [], href: companyHref };
+      return { name: live.roleDefault?.name || 'Role default', source: 'The role-based dashboard for their role', boards: ROLE_DEFAULT().map(b => boardMeta(b.id).name), href: P('admin', '/custom-dashboards') };
+    }
     if (subject.company && subject.kind === 'external') return { name: `${subject.company} dashboard`, source: `Inherited from the company ${subject.company}`, boards: ['Patients', 'Billing'], href: P('admin', '/users/co1/settings?type=company') };
     return { name: subject.dir?.dashboards[0]?.name || 'Role default', source: 'The role-based dashboard for their role', boards: ROLE_DEFAULT().map(b => boardMeta(b.id).name), href: P('admin', '/custom-dashboards') };
   })();
 
-  const loadCopy = (src: { id: string; name: string; custom: boolean }) => {
+  const loadCopy = async (src: { id: string; name: string; custom: boolean; type?: string }) => {
+    if (live) {
+      let r: { name: string; id: string; config: Record<string, any> };
+      try {
+        r = await liveFetch(`/users/${encodeURIComponent(src.id)}/settings?type=${encodeURIComponent(src.type || 'external')}`);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : 'Could not load that dashboard.');
+        return;
+      }
+      const copied = fromPortalConfig({ ...r.config, enabled: true, templateId: undefined, copiedFromUserId: undefined, isIndependent: undefined });
+      if (!copied.boards.length && r.config?.boards?.length) toast.warning(`${src.name} uses boards from a different practice, so none could be copied.`);
+      if (isTemplate) {
+        setState(s => ({ ...s, boards: copied.boards }));
+        toast.success(`Loaded ${src.name}'s dashboard into the template. Review and click Save changes.`);
+        return;
+      }
+      setState(s => ({ ...copied, updates: copied.updates ?? s.updates, mode: 'copy', copiedFrom: { id: src.id, name: src.name }, independent: false, customName: '' }));
+      toast.success(`Copied dashboard from ${src.name}. Review and click Save changes.`);
+      return;
+    }
     const nb = sampleBoards(src.custom ? 'full' : 'lite');
     if (isTemplate) {
       setState(s => ({ ...s, boards: nb }));
@@ -373,7 +439,7 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
           icon={Building2}
           title="This user is a company admin"
           description={<>Dashboard settings are managed at the company level, not per person. Company: <span className="font-medium text-foreground">{subject.company}</span>.</>}
-          action={isAdmin ? <Button asChild><Link href={P('admin', '/users/co1/settings?type=company')}>Open company settings</Link></Button> : undefined}
+          action={isAdmin ? <Button asChild><Link href={companyHref}>Open company settings</Link></Button> : undefined}
         />
       ) : (
         <div className="flex gap-6">
@@ -388,7 +454,7 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
               title="Dashboard source"
               description={isTemplate ? 'Linked law firms see these boards and widgets with their own cases.' : 'Where this dashboard comes from.'}
               actions={
-                <Button variant="outline" size="sm" onClick={() => { setRefreshing(true); setTimeout(() => { setRefreshing(false); toast.success(`Loaded ${SETTINGS_BOARDS.length} boards from Monday.com`); }, 700); }} disabled={refreshing}>
+                <Button variant="outline" size="sm" onClick={() => { if (live) { router.refresh(); toast.success(`Loaded ${boardList().length} boards for this practice`); return; } setRefreshing(true); setTimeout(() => { setRefreshing(false); toast.success(`Loaded ${SETTINGS_BOARDS.length} boards from Monday.com`); }, 700); }} disabled={refreshing}>
                   {refreshing ? <Loader className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />} Refresh boards
                 </Button>
               }
@@ -445,6 +511,17 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
                           className="font-medium underline-offset-2 hover:underline disabled:opacity-50"
                           onClick={() => {
                             setDetaching(true);
+                            if (live) {
+                              liveFetch<{ config: Record<string, any> }>(`${settingsPath}?type=company`)
+                                .then(r => {
+                                  const copy = fromPortalConfig({ ...r.config, enabled: true, templateId: undefined });
+                                  setState(s => ({ ...copy, mode: 'custom', copiedFrom: undefined, independent: true, customName: `${subject.name} dashboard`, updates: copy.updates ?? s.updates }));
+                                  toast.success('Detached. Review the copy and click Save changes.');
+                                })
+                                .catch(e => toast.error(e instanceof Error ? e.message : 'Could not load the template.'))
+                                .finally(() => setDetaching(false));
+                              return;
+                            }
                             setTimeout(() => {
                               setDetaching(false);
                               setState(s => ({ ...sampleState('custom', sampleBoards('full')), mode: 'custom', independent: true, customName: `${subject.name} dashboard`, updates: s.updates }));
@@ -561,10 +638,13 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
 
             {/* ---------- Side actions (order differs by scope) ---------- */}
             {(isAdmin ? ['move', 'mpa', 'extension'] : ['mpa', 'move']).map(k => {
-              if (k === 'move' && subject.kind === 'external') return <MoveCard key={k} subject={subject} scope={scope} onDone={() => router.push(P(scope, '/users'))} />;
+              if (k === 'move' && subject.kind === 'external') return <MoveCard key={k} subject={subject} scope={scope} live={!!live} onDone={() => router.push(P(scope, '/users'))} />;
               if (k === 'mpa' && subject.kind === 'internal')
                 return (
-                  <Section key={k} id="mpa" title={isAdmin ? 'Medical practice admin' : 'Practice admin access'} description="Saves as soon as you switch it." actions={<Switch checked={mpa} onCheckedChange={v => { setMpa(v); toast.success(v ? 'Medical practice admin enabled' : 'Medical practice admin disabled'); }} aria-label="Medical practice admin" />}>
+                  <Section key={k} id="mpa" title={isAdmin ? 'Medical practice admin' : 'Practice admin access'} description="Saves as soon as you switch it." actions={<Switch checked={mpa} onCheckedChange={v => {
+                    if (live) { run(`/users/${encodeURIComponent(subject.id)}`, 'PATCH', { type: 'internal', action: 'mpa', enabled: v }, v ? 'Medical practice admin enabled' : 'Medical practice admin disabled').then(r => { if (r) setMpa(v); }); return; }
+                    setMpa(v); toast.success(v ? 'Medical practice admin enabled' : 'Medical practice admin disabled');
+                  }} aria-label="Medical practice admin" />}>
                     {mpa ? (
                       <Note tone="blue" icon={ShieldCheck}><span className="font-medium">Admin access enabled.</span> This user sees the same dashboard as the medical practice, with practice-level views and functions.</Note>
                     ) : (
@@ -572,7 +652,7 @@ function Editor({ scope, subject }: { scope: Scope; subject: Subject }) {
                     )}
                   </Section>
                 );
-              if (k === 'extension' && isAdmin && subject.kind === 'internal') return <ExtensionCard key={k} subject={subject} />;
+              if (k === 'extension' && isAdmin && subject.kind === 'internal') return <ExtensionCard key={k} subject={subject} live={live?.extension ?? undefined} />;
               return null;
             })}
 
@@ -660,7 +740,7 @@ function HeaderSwitch({ on, set, label }: { on: boolean; set: (v: boolean) => vo
 
 /* ---------------- Move to internal (external only) ---------------- */
 
-function MoveCard({ subject, scope, onDone }: { subject: Subject; scope: Scope; onDone: () => void }) {
+function MoveCard({ subject, scope, onDone, live }: { subject: Subject; scope: Scope; onDone: () => void; live?: boolean }) {
   const [step, setStep] = React.useState<'idle' | 'confirm' | 'moving'>('idle');
   return (
     <Section id="move" title="Move to internal users" description="For people who joined the practice's own staff.">
@@ -692,6 +772,12 @@ function MoveCard({ subject, scope, onDone }: { subject: Subject; scope: Scope; 
                   disabled={step === 'moving'}
                   onClick={() => {
                     setStep('moving');
+                    if (live) {
+                      liveFetch(`/users/${encodeURIComponent(subject.id)}`, 'PATCH', { type: 'external', action: 'move_internal' })
+                        .then(() => { toast.success('User moved to internal users'); onDone(); })
+                        .catch(e => { toast.error(e instanceof Error ? e.message : 'Could not move this user.'); setStep('confirm'); });
+                      return;
+                    }
                     setTimeout(() => {
                       toast.success('User moved to internal users');
                       setTimeout(onDone, 1500);
@@ -712,25 +798,30 @@ function MoveCard({ subject, scope, onDone }: { subject: Subject; scope: Scope; 
 
 /* ---------------- Chrome extension (admin, internal only) ---------------- */
 
-function ExtensionCard({ subject }: { subject: Subject }) {
-  const initial = React.useMemo(() => ({ access: subject.status === 'Active', selected: ['x1', 'x3'], first: 'x1' }), [subject.status]);
-  const [loading, setLoading] = React.useState(true);
+function ExtensionCard({ subject, live }: { subject: Subject; live?: NonNullable<LiveSettings['extension']> }) {
+  const run = useLiveAction();
+  const configsList = live ? live.configs : EXTENSION_CONFIGS;
+  const initial = React.useMemo(() => (live ? { access: live.access, selected: live.selected, first: live.first } : { access: subject.status === 'Active', selected: ['x1', 'x3'], first: 'x1' }), [live, subject.status]);
+  const [loading, setLoading] = React.useState(!live);
   const [failed, setFailed] = React.useState(false);
   const [saved, setSaved] = React.useState(initial);
   const [v, setV] = React.useState(initial);
   const [saving, setSaving] = React.useState(false);
   const load = React.useCallback(() => {
+    if (live) return;
     setLoading(true);
     setFailed(false);
     setTimeout(() => setLoading(false), 500);
-  }, []);
+  }, [live]);
   React.useEffect(load, [load]);
   const dirty = JSON.stringify(v) !== JSON.stringify(saved);
   const toggle = (id: string, on: boolean) => {
     const selected = on ? [...v.selected, id] : v.selected.filter(x => x !== id);
     setV({ ...v, selected, first: selected.includes(v.first) ? v.first : '' });
   };
-  const running = EXTENSION_CONFIGS.find(c => c.id === saved.first) || EXTENSION_CONFIGS.find(c => saved.selected.includes(c.id));
+  const running = configsList.find(c => c.id === saved.first) || configsList.find(c => saved.selected.includes(c.id));
+  const lastSignIn = live ? live.lastSignIn : subject.dir?.lastExtension;
+  const lastCheck = live ? live.lastCheck : subject.dir?.lastExtension;
   return (
     <Section
       id="extension"
@@ -746,10 +837,10 @@ function ExtensionCard({ subject }: { subject: Subject }) {
         <div className="space-y-4">
           {!v.access && <Note>Extension access is off. This user cannot sign in to the Chrome extension and receives no configurations.</Note>}
           <div className={cn('space-y-2', !v.access && 'pointer-events-none opacity-50')}>
-            {EXTENSION_CONFIGS.length === 0 ? (
+            {configsList.length === 0 ? (
               <p className="text-sm text-muted-foreground">This practice has no extension configurations yet. <Link href={P('admin', '/extension-configs')} className="text-blue-700 hover:underline">Upload one.</Link></p>
             ) : (
-              EXTENSION_CONFIGS.map(c => (
+              configsList.map(c => (
                 <label key={c.id} className="flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2">
                   <Checkbox checked={v.selected.includes(c.id)} onCheckedChange={on => toggle(c.id, !!on)} className="mt-0.5" />
                   <span className="min-w-0 flex-1">
@@ -768,23 +859,31 @@ function ExtensionCard({ subject }: { subject: Subject }) {
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="__first">First in the list</SelectItem>
-                  {EXTENSION_CONFIGS.filter(c => v.selected.includes(c.id)).map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
+                  {configsList.filter(c => v.selected.includes(c.id)).map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
           )}
           <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
-            <div><dt className="text-xs text-muted-foreground">Last extension sign-in</dt><dd className="font-medium tabular">{subject.dir?.lastExtension ? fmtDateTime(subject.dir.lastExtension) : 'never'}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">Last config check</dt><dd className="font-medium tabular">{subject.dir?.lastExtension ? fmtDateTime(subject.dir.lastExtension) : 'never'}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">Running</dt><dd><Badge variant="info">Running {running ? `${running.name} v${running.version}` : 'a removed configuration'}</Badge></dd></div>
+            <div><dt className="text-xs text-muted-foreground">Last extension sign-in</dt><dd className="font-medium tabular">{lastSignIn ? fmtDateTime(lastSignIn) : 'never'}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">Last config check</dt><dd className="font-medium tabular">{lastCheck ? fmtDateTime(lastCheck) : 'never'}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">Running</dt><dd><Badge variant="info">{running ? `Running ${running.name} v${live?.applied[running.id] ?? running.version}` : live && !saved.selected.length ? 'No configuration assigned' : 'Running a removed configuration'}</Badge></dd></div>
           </dl>
           <div className="flex justify-end gap-2">
             {dirty && <Button variant="ghost" size="sm" onClick={() => setV(saved)}>Discard</Button>}
-            <Button size="sm" variant="outline" className="mr-auto text-muted-foreground" onClick={() => setFailed(true)} title="Preview only: show the error state">Simulate load error</Button>
+            {!live && <Button size="sm" variant="outline" className="mr-auto text-muted-foreground" onClick={() => setFailed(true)} title="Preview only: show the error state">Simulate load error</Button>}
             <Button
               size="sm"
               disabled={!dirty || saving}
-              onClick={() => { setSaving(true); setTimeout(() => { setSaving(false); setSaved(v); toast.success('Chrome extension settings saved'); }, 500); }}
+              onClick={() => {
+                setSaving(true);
+                if (live) {
+                  run(`/users/${encodeURIComponent(subject.id)}`, 'PATCH', { type: 'internal', action: 'extension', access: v.access, configIds: v.selected, defaultId: v.first || null }, 'Chrome extension settings saved')
+                    .then(r => { setSaving(false); if (r) setSaved(v); });
+                  return;
+                }
+                setTimeout(() => { setSaving(false); setSaved(v); toast.success('Chrome extension settings saved'); }, 500);
+              }}
             >
               {saving ? <Loader className="h-4 w-4" /> : <Save className="h-4 w-4" />} Save
             </Button>

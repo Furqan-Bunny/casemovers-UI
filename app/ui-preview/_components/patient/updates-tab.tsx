@@ -3,7 +3,8 @@
 import * as React from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { toast } from 'sonner';
-import { AtSign, ChevronDown, ChevronUp, CornerDownRight, MessageSquare, RefreshCw, Search, Send, X } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { AtSign, ChevronDown, ChevronUp, CornerDownRight, MessageSquare, RefreshCw, Search, Send, Trash2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -12,6 +13,13 @@ import { Loader } from '@/components/ui/loader';
 import { RichText, RichTextEditor, finalizeRichText, isRichTextEmpty, plainToRichText, richTextToPlain, sanitizeRichText } from '@/components/ui/rich-text';
 import { fmtDateTime, initials } from '../../_mock/data';
 import { MENTION_USERS, PRIMARY_PRACTICE, type PUpdate } from '../../_mock/patient';
+import { liveFetch } from '../live-api';
+
+type Person = { id: string; name: string; role: string };
+/** Live mode adds ownership (delete own) to the sample PUpdate shape. */
+type UpdateItem = Omit<PUpdate, 'replies'> & { mine?: boolean; replies: (PUpdate['replies'][number] & { mine?: boolean })[] };
+/** Live mode: real people to @mention, the item new updates are posted to (null = updates are off), and the primary practice. */
+export interface LiveUpdatesProps { people: Person[]; itemId: string | null; primary: string }
 
 /* Monday.com updates on the patient item: post (rich text), reply, @mention, filter by person, "tagged me". */
 
@@ -51,16 +59,19 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString('en-US', { hour: 
 
 type Reply = PUpdate['replies'][number];
 
-export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _preWrap, showSource, composeSignal }: {
-  updates: PUpdate[]; me: string; myRole: string; emptyText: string; preWrap: boolean; showSource: boolean; composeSignal: number;
+export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _preWrap, showSource, composeSignal, live }: {
+  updates: PUpdate[]; me: string; myRole: string; emptyText: string; preWrap: boolean; showSource: boolean; composeSignal: number; live?: LiveUpdatesProps;
 }) {
-  const peopleNames = React.useMemo(() => [...MENTION_USERS.map(m => m.name), me], [me]);
-  const people = React.useMemo(() => [...MENTION_USERS, ...(MENTION_USERS.some(m => m.name === me) ? [] : [{ id: 'me', name: me, role: myRole }])], [me, myRole]);
+  const router = useRouter();
+  const known = live ? live.people : MENTION_USERS;
+  const primary = live ? live.primary : PRIMARY_PRACTICE.name;
+  const peopleNames = React.useMemo(() => [...known.map(m => m.name), me], [known, me]);
+  const people = React.useMemo(() => [...known, ...(known.some(m => m.name === me) ? [] : [{ id: 'me', name: me, role: myRole }])], [known, me, myRole]);
   // Older bodies are plain text; everything is kept as sanitized rich text from here on.
   const toRich = React.useCallback((body: string) => (/<\/?[a-z][^>]*>/i.test(body) ? sanitizeRichText(body) : plainToRichText(body, peopleNames)), [peopleNames]);
-  const normalize = React.useCallback((list: PUpdate[]) => list.map(u => ({ ...u, body: toRich(u.body), replies: u.replies.map(r => ({ ...r, body: toRich(r.body) })) })), [toRich]);
+  const normalize = React.useCallback((list: UpdateItem[]): UpdateItem[] => list.map(u => ({ ...u, body: toRich(u.body), replies: u.replies.map(r => ({ ...r, body: toRich(r.body) })) })), [toRich]);
 
-  const [updates, setUpdates] = React.useState(() => normalize(initial));
+  const [updates, setUpdates] = React.useState<UpdateItem[]>(() => normalize(initial));
   React.useEffect(() => setUpdates(normalize(initial)), [initial, normalize]);
 
   const [draft, setDraft] = React.useState('');
@@ -91,7 +102,7 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
   const list = updates.filter(u => (mode === 'all' || tagged(u)) && (!author || u.author === author || u.replies.some(r => r.author === author)) && matchesQuery(u));
 
   const groups = React.useMemo(() => {
-    const out: { label: string; items: PUpdate[] }[] = [];
+    const out: { label: string; items: UpdateItem[] }[] = [];
     for (const u of list) {
       const label = dayLabel(u.at);
       const g = out[out.length - 1];
@@ -119,8 +130,23 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
     return Array.from(m.values()).sort((a, b) => b.posts - a.posts || b.last.localeCompare(a.last));
   }, [updates, people]);
 
-  const post = () => {
+  const post = async () => {
     if (isRichTextEmpty(draft)) { toast.error('Please enter update text'); return; }
+    if (live) {
+      if (!live.itemId) return;
+      setPosting(true);
+      try {
+        const r = await liveFetch<{ update: UpdateItem }>('/updates', 'POST', { itemId: live.itemId, body: finalizeRichText(draft) });
+        setUpdates(u => [r.update, ...u]);
+        setDraft(''); setComposerOpen(false); setMode('all'); setAuthor(null); setQ(''); setFlash(r.update.id);
+        toast.success('Update posted successfully');
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : 'Could not post the update.');
+      } finally {
+        setPosting(false);
+      }
+      return;
+    }
     setPosting(true);
     setTimeout(() => {
       const id = `n${Date.now()}`;
@@ -135,14 +161,35 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
       toast.success('Update posted successfully', { description: 'Saved (preview)' });
     }, 350);
   };
-  const sendReply = (id: string) => {
+  const sendReply = async (id: string) => {
     if (isRichTextEmpty(reply)) { toast.error('Please enter reply text'); return; }
+    if (live) {
+      try {
+        const r = await liveFetch<{ reply: UpdateItem['replies'][number] }>('/updates', 'POST', { parentId: id, body: finalizeRichText(reply) });
+        setUpdates(us => us.map(u => (u.id === id ? { ...u, replies: [...u.replies, r.reply] } : u)));
+        setCollapsed(c => ({ ...c, [id]: false }));
+        setReply(''); setReplyTo(null);
+        toast.success('Reply posted successfully');
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : 'Could not post the reply.');
+      }
+      return;
+    }
     const r: Reply = { id: `r${Date.now()}`, author: me, at: new Date().toISOString(), body: finalizeRichText(reply) };
     setUpdates(us => us.map(u => (u.id === id ? { ...u, replies: [...u.replies, r] } : u)));
     setCollapsed(c => ({ ...c, [id]: false }));
     setReply('');
     setReplyTo(null);
     toast.success('Reply posted successfully', { description: 'Saved (preview)' });
+  };
+  const remove = async (id: string, parent?: string) => {
+    try {
+      await liveFetch(`/updates/${encodeURIComponent(id)}`, 'DELETE');
+      setUpdates(us => (parent ? us.map(u => (u.id === parent ? { ...u, replies: u.replies.filter(r => r.id !== id) } : u)) : us.filter(u => u.id !== id)));
+      toast.success(parent ? 'Reply deleted' : 'Update deleted');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Could not delete it.');
+    }
   };
   const jumpTo = (id: string) => {
     setMode('all'); setAuthor(null); setQ('');
@@ -165,7 +212,9 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
       <div className="min-w-0 space-y-5">
         {/* Composer */}
         <div ref={composerRef} className="rounded-xl border bg-card p-4 shadow-surface">
-          {composerOpen ? (
+          {live && !live.itemId ? (
+            <p className="text-sm text-muted-foreground">Updates are turned off for this practice.</p>
+          ) : composerOpen ? (
             <div className="flex gap-3">
               <Avatar name={me} />
               <div className="min-w-0 flex-1">
@@ -180,7 +229,7 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
                   placeholder="Write an update. Type @ to mention someone."
                   footer={(
                     <>
-                      <span className="text-[11px] text-muted-foreground">Posts to the case on Monday.com · Ctrl+Enter to post</span>
+                      <span className="text-[11px] text-muted-foreground">{live ? 'Posts to this case' : 'Posts to the case on Monday.com'} · Ctrl+Enter to post</span>
                       <div className="ml-auto flex gap-2">
                         <Button variant="ghost" size="sm" onClick={() => { setComposerOpen(false); setDraft(''); }}>Cancel</Button>
                         <Button size="sm" onClick={post} disabled={posting || isRichTextEmpty(draft)}>
@@ -223,7 +272,7 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input value={q} onChange={e => setQ(e.target.value)} placeholder="Search updates" aria-label="Search updates" className="h-9 pl-8" />
           </div>
-          <Button variant="outline" size="sm" className="h-9" onClick={() => { setRefreshing(true); setTimeout(() => { setRefreshing(false); toast('Updates refreshed'); }, 500); }}>
+          <Button variant="outline" size="sm" className="h-9" onClick={() => { if (live) { router.refresh(); toast('Updates refreshed'); return; } setRefreshing(true); setTimeout(() => { setRefreshing(false); toast('Updates refreshed'); }, 500); }}>
             {refreshing ? <Loader className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />} Refresh
           </Button>
         </div>
@@ -255,11 +304,14 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                               <button className="text-sm font-semibold hover:underline" onClick={() => setAuthor(u.author)} title={`Show updates from ${u.author}`}>{u.author}</button>
                               <span className="text-xs text-muted-foreground">{u.role}</span>
-                              {showSource && u.source !== PRIMARY_PRACTICE.name && (
+                              {showSource && u.source !== primary && (
                                 <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 ring-1 ring-inset ring-violet-600/20">{u.source}</span>
                               )}
                               {tagged(u) && <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 ring-1 ring-inset ring-amber-600/25">Mentions you</span>}
                               <time className="ml-auto text-xs tabular text-muted-foreground" dateTime={u.at} title={fmtDateTime(u.at)} suppressHydrationWarning>{time(u.at)}</time>
+                              {live && u.mine && (
+                                <button className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-rose-600" title="Delete update" aria-label="Delete update" onClick={() => { if (window.confirm('Delete this update and its replies?')) remove(u.id); }}><Trash2 className="h-3.5 w-3.5" /></button>
+                              )}
                             </div>
                             <RichText html={u.body} me={me} className="mt-1.5" />
                           </div>
@@ -283,6 +335,9 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
                                         <p className="text-xs text-muted-foreground">
                                           <span className="font-semibold text-foreground">{r.author}</span>
                                           <time className="ml-2 tabular" dateTime={r.at} title={fmtDateTime(r.at)} suppressHydrationWarning>{ago(r.at)}</time>
+                                          {live && r.mine && (
+                                            <button className="ml-2 align-middle text-muted-foreground hover:text-rose-600" title="Delete reply" aria-label="Delete reply" onClick={() => { if (window.confirm('Delete this reply?')) remove(r.id, u.id); }}><Trash2 className="inline h-3 w-3" /></button>
+                                          )}
                                         </p>
                                         <RichText html={r.body} me={me} className="mt-0.5" />
                                       </div>
@@ -295,7 +350,7 @@ export function UpdatesTab({ updates: initial, me, myRole, emptyText, preWrap: _
                         )}
 
                         <div className={cn('border-t px-4 py-2.5', replyTo === u.id && 'bg-slate-50/50')}>
-                          {replyTo === u.id ? (
+                          {live && !live.itemId ? null : replyTo === u.id ? (
                             <div className="flex gap-2.5">
                               <Avatar name={me} size="sm" />
                               <div className="min-w-0 flex-1">

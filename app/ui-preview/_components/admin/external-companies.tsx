@@ -6,8 +6,11 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import type { ColumnDef } from '@tanstack/react-table';
 import { toast } from 'sonner';
 import {
-  Building2, CheckCircle2, Clock, Ban, MoreHorizontal, Eye, Users, Mail, PauseCircle, PlayCircle, Send, ShieldOff, Plus, Info, Activity, ShieldCheck, X, Crown,
+  Building2, CheckCircle2, Clock, Ban, MoreHorizontal, Eye, Users, Mail, PauseCircle, PlayCircle, Send, ShieldOff, Plus, Info, Activity, ShieldCheck, X, Crown, Trash2,
 } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
+import { Label } from '@/components/ui/label';
+import { useLiveAction } from '../live-api';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -30,6 +33,54 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 type Row = PreviewCompany & { active: number; total: number };
 
+/** Live mode (AWS database) extras on each company row. */
+export type LiveCompany = Row & { companyId: string; submitCase: boolean; mfa: boolean; shared: boolean; practiceNames?: string[] };
+export interface CompaniesLive { companies: LiveCompany[] }
+export interface CompanyDetailLive {
+  company: LiveCompany;
+  members: CompanyMember[];
+  activity: { id: string; at: string; user: string; email: string; memberId: string; action: string; category: string; ip: string; result: string }[];
+}
+type Run = ReturnType<typeof useLiveAction>;
+const coPath = (id: string) => `/companies/${encodeURIComponent(id)}`;
+
+/* ---------- set / change the company admin (live mode) ---------- */
+
+export function SetAdminDialog({ company, onClose, onDone }: { company: { id: string; name: string; domain: string } | null; onClose: () => void; onDone?: (r: { name: string; email: string; tempPassword: string | null }) => void }) {
+  const run = useLiveAction();
+  const [f, setF] = React.useState({ name: '', email: '', phone: '' });
+  const [busy, setBusy] = React.useState(false);
+  React.useEffect(() => { if (company) setF({ name: '', email: '', phone: '' }); }, [company]);
+  const submit = async () => {
+    if (!EMAIL_RE.test(f.email.trim())) return toast.error('Enter a valid email address.');
+    setBusy(true);
+    const r = await run<{ name: string; email: string; tempPassword: string | null }>(coPath(company!.id), 'PATCH', { action: 'set_admin', name: f.name, email: f.email, phone: f.phone }, out => `${out.email} is now the company admin`);
+    setBusy(false);
+    if (!r) return;
+    onClose();
+    if (r.tempPassword) onDone?.(r);
+  };
+  return (
+    <Dialog open={!!company} onOpenChange={o => !o && !busy && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Company admin for {company?.name}</DialogTitle>
+          <DialogDescription>Enter a current member's email to make them the admin, or a new person to invite them. The previous admin becomes a regular user.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <Field label="Admin email" required hint={company?.domain ? `Usually @${company.domain}` : undefined}><Input type="email" value={f.email} onChange={e => setF({ ...f, email: e.target.value.toLowerCase().trim() })} /></Field>
+          <Field label="Full name" hint="Needed only for someone new."><Input value={f.name} onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+          <Field label="Phone" hint="Optional. Used for two-step sign-in."><Input value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} placeholder="+1 404 555 0100" /></Field>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button onClick={submit} disabled={busy}>{busy ? <Loader className="h-4 w-4" /> : <Crown className="h-4 w-4" />} Save admin</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function withCounts(c: PreviewCompany): Row {
   const m = companyMembers(c.id);
   return { ...c, active: m.filter(x => x.status === 'Active').length, total: m.length };
@@ -37,8 +88,45 @@ function withCounts(c: PreviewCompany): Row {
 
 /* ---------- shared: company actions ---------- */
 
-function useCompanyActions(update: (id: string, patch: Partial<PreviewCompany>) => void) {
+function useCompanyActions(update: (id: string, patch: Partial<PreviewCompany>) => void, run?: Run, onCreds?: (c: { email: string; password: string }) => void) {
   const [confirm, node] = useConfirm();
+  if (run) {
+    const shared = (c: PreviewCompany) => !!(c as LiveCompany).shared;
+    return {
+      node,
+      suspend: (c: PreviewCompany) => confirm({
+        title: `Suspend ${c.name}?`,
+        description: 'Every user in this company is signed out and cannot sign in until you activate the company again. Their accounts and data are kept.',
+        confirmLabel: 'Suspend company', destructive: true,
+        onConfirm: () => { run(coPath(c.id), 'PATCH', { action: 'suspend' }, `${c.name} suspended`); },
+      }),
+      activate: (c: PreviewCompany) => confirm({
+        title: `Activate ${c.name}?`, description: 'Users can sign in again with their existing passwords.', confirmLabel: 'Activate',
+        onConfirm: () => { run(coPath(c.id), 'PATCH', { action: 'activate' }, `${c.name} is active again`); },
+      }),
+      revoke: (c: PreviewCompany) => confirm(shared(c) ? {
+        title: `Remove ${c.name} from your practice?`,
+        description: 'This company also works with other practices, so only its access to your cases is removed. You can invite it again later.',
+        confirmLabel: 'Remove from practice', destructive: true,
+        onConfirm: () => { run(coPath(c.id), 'PATCH', { action: 'revoke' }, `${c.name} removed from your practice`); },
+      } : {
+        title: `Revoke access for ${c.name}?`,
+        description: 'All users in this company lose access to your cases and documents and are signed out. To pause access but keep it easy to restore, suspend instead.',
+        confirmLabel: 'Revoke access', destructive: true,
+        onConfirm: () => { run(coPath(c.id), 'PATCH', { action: 'revoke' }, `Access revoked for ${c.name}`); },
+      }),
+      resend: async (c: PreviewCompany) => {
+        const r = await run<{ email: string; tempPassword: string }>(coPath(c.id), 'PATCH', { action: 'resend' }, `Invitation renewed for ${c.adminEmail}`);
+        if (r?.tempPassword) onCreds?.({ email: r.email, password: r.tempPassword });
+      },
+      remove: (c: PreviewCompany, after?: () => void) => confirm({
+        title: `Delete ${c.name} permanently?`,
+        description: 'The company and all of its user accounts are removed, and they are signed out. Activity logs are kept for HIPAA. This cannot be undone.',
+        confirmLabel: 'Delete company', destructive: true,
+        onConfirm: async () => { const r = await run(coPath(c.id), 'DELETE', undefined, `${c.name} deleted`); if (r) after?.(); },
+      }),
+    };
+  }
   const suspend = (c: PreviewCompany) =>
     confirm({
       title: `Suspend ${c.name}?`,
@@ -62,13 +150,14 @@ function useCompanyActions(update: (id: string, patch: Partial<PreviewCompany>) 
       destructive: true,
       onConfirm: () => { update(c.id, { status: 'Revoked' }); toast.success(`Access revoked for ${c.name}`); },
     });
-  const resend = (c: PreviewCompany) => toast.success(`Invitation resent to ${c.adminEmail}`);
-  return { suspend, activate, revoke, resend, node };
+  const resend = (c: PreviewCompany) => { toast.success(`Invitation resent to ${c.adminEmail}`); };
+  return { suspend, activate, revoke, resend, node, remove: undefined as undefined | ((c: PreviewCompany, after?: () => void) => void) };
 }
 
 /* ---------- invite dialog ---------- */
 
-function InviteCompanyDialog({ open, onOpenChange, onInvited }: { open: boolean; onOpenChange: (o: boolean) => void; onInvited: (c: PreviewCompany) => void }) {
+function InviteCompanyDialog({ open, onOpenChange, onInvited, live }: { open: boolean; onOpenChange: (o: boolean) => void; onInvited: (c: PreviewCompany) => void; live?: boolean }) {
+  const run = useLiveAction();
   const empty = { name: '', domain: '', type: 'Law firm', other: '', adminName: '', adminEmail: '' };
   const [f, setF] = React.useState(empty);
   const [err, setErr] = React.useState<Record<string, string>>({});
@@ -81,8 +170,18 @@ function InviteCompanyDialog({ open, onOpenChange, onInvited }: { open: boolean;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const send = () => {
+  const send = async () => {
     setBusy(true);
+    if (live) {
+      const r = await run<{ email: string; tempPassword: string | null }>('/companies', 'POST', {
+        name: f.name.trim(), domain: f.domain, type: f.type, typeOther: f.other.trim(), adminName: f.adminName.trim(), adminEmail: f.adminEmail,
+      }, `Invitation created for ${f.adminEmail}`);
+      setBusy(false);
+      if (!r) return;
+      onOpenChange(false);
+      if (r.tempPassword && r.email) setCreds({ email: r.email, password: r.tempPassword });
+      return;
+    }
     setTimeout(() => {
       setBusy(false);
       const c: PreviewCompany = {
@@ -175,13 +274,16 @@ function InviteCompanyDialog({ open, onOpenChange, onInvited }: { open: boolean;
 
 /* ================= List ================= */
 
-export function ExternalCompaniesList() {
+export function ExternalCompaniesList({ live }: { live?: CompaniesLive } = {}) {
   const router = useRouter();
-  const [companies, setCompanies] = React.useState<Row[]>(() => EXT_COMPANIES.map(withCounts));
+  const run = useLiveAction();
+  const [companies, setCompanies] = React.useState<Row[]>(() => live?.companies ?? EXT_COMPANIES.map(withCounts));
+  React.useEffect(() => { if (live) setCompanies(live.companies); }, [live]);
   const [statFilter, setStatFilter] = React.useState<CompanyStatus | 'All'>('All');
   const [inviteOpen, setInviteOpen] = React.useState(false);
+  const [creds, setCreds] = React.useState<{ email: string; password: string } | null>(null);
   const update = (id: string, patch: Partial<PreviewCompany>) => setCompanies(cs => cs.map(c => (c.id === id ? { ...c, ...patch } : c)));
-  const actions = useCompanyActions(update);
+  const actions = useCompanyActions(update, live ? run : undefined, setCreds);
 
   const count = (s: CompanyStatus) => companies.filter(c => c.status === s).length;
   const data = statFilter === 'All' ? companies : companies.filter(c => c.status === statFilter);
@@ -195,7 +297,7 @@ export function ExternalCompaniesList() {
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-700"><Building2 className="h-4 w-4" /></span>
             <div className="min-w-0">
               <Link href={P('medical', `/external-companies/${row.original.id}`)} onClick={e => e.stopPropagation()} className="font-medium hover:underline">{row.original.name}</Link>
-              <p className="text-xs text-muted-foreground">ID: {row.original.id}</p>
+              <p className="text-xs text-muted-foreground">ID: {(row.original as LiveCompany).companyId ?? row.original.id}</p>
             </div>
           </div>
         ),
@@ -233,10 +335,11 @@ export function ExternalCompaniesList() {
                   <DropdownMenuItem onClick={() => router.push(P('medical', `/external-companies/${c.id}?tab=users`))}><Users className="h-4 w-4" /> View users</DropdownMenuItem>
                   <DropdownMenuItem asChild><a href={`mailto:${c.adminEmail}?subject=${encodeURIComponent('CaseMovers portal access')}`}><Mail className="h-4 w-4" /> Contact admin</a></DropdownMenuItem>
                   <DropdownMenuSeparator />
-                  {c.status === 'Active' && <DropdownMenuItem onClick={() => actions.suspend(c)}><PauseCircle className="h-4 w-4" /> Suspend access</DropdownMenuItem>}
-                  {(c.status === 'Suspended' || c.status === 'Revoked') && <DropdownMenuItem onClick={() => actions.activate(c)}><PlayCircle className="h-4 w-4" /> Activate access</DropdownMenuItem>}
-                  {c.status === 'Pending' && <DropdownMenuItem onClick={() => actions.resend(c)}><Send className="h-4 w-4" /> Resend invitation</DropdownMenuItem>}
-                  {c.status !== 'Revoked' && <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => actions.revoke(c)}><ShieldOff className="h-4 w-4" /> Revoke access</DropdownMenuItem>}
+                  {c.status === 'Active' && !(c as LiveCompany).shared && <DropdownMenuItem onClick={() => actions.suspend(c)}><PauseCircle className="h-4 w-4" /> Suspend access</DropdownMenuItem>}
+                  {(c.status === 'Suspended' || c.status === 'Revoked') && !(c as LiveCompany).shared && <DropdownMenuItem onClick={() => actions.activate(c)}><PlayCircle className="h-4 w-4" /> Activate access</DropdownMenuItem>}
+                  {c.status === 'Pending' && c.adminEmail && <DropdownMenuItem onClick={() => actions.resend(c)}><Send className="h-4 w-4" /> Resend invitation</DropdownMenuItem>}
+                  {c.status !== 'Revoked' && <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => actions.revoke(c)}><ShieldOff className="h-4 w-4" /> {(c as LiveCompany).shared ? 'Remove from practice' : 'Revoke access'}</DropdownMenuItem>}
+                  {actions.remove && !(c as LiveCompany).shared && <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => actions.remove!(c)}><Trash2 className="h-4 w-4" /> Delete permanently</DropdownMenuItem>}
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
@@ -245,7 +348,7 @@ export function ExternalCompaniesList() {
       },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
+    [live]
   );
 
   const stat = (label: string, s: CompanyStatus | 'All', value: number, icon: any, tone: any, hint: string) => (
@@ -296,34 +399,41 @@ export function ExternalCompaniesList() {
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" /> Company-based access: each company sees only the cases linked to it, and only people with the company email domain can be added.
       </p>
 
-      <InviteCompanyDialog open={inviteOpen} onOpenChange={setInviteOpen} onInvited={c => setCompanies(cs => [withCounts(c), ...cs])} />
+      <InviteCompanyDialog open={inviteOpen} onOpenChange={setInviteOpen} onInvited={c => setCompanies(cs => [withCounts(c), ...cs])} live={!!live} />
       {actions.node}
+      <CredentialsDialog creds={creds} onClose={() => setCreds(null)} title="Invitation renewed" />
     </div>
   );
 }
 
 /* ================= Detail ================= */
 
-export function ExternalCompanyDetail({ id }: { id: string }) {
+export function ExternalCompanyDetail({ id, live }: { id: string; live?: CompanyDetailLive }) {
   const search = useSearchParams();
-  const [company, setCompany] = React.useState<PreviewCompany>(() => companyById(id)!);
-  const [members, setMembers] = React.useState<CompanyMember[]>(() => companyMembers(id));
+  const router = useRouter();
+  const run = useLiveAction();
+  const [company, setCompany] = React.useState<PreviewCompany>(() => live?.company ?? companyById(id)!);
+  const [members, setMembers] = React.useState<CompanyMember[]>(() => live?.members ?? companyMembers(id));
+  React.useEffect(() => { if (live) { setCompany(live.company); setMembers(live.members); } }, [live]);
+  const [creds, setCreds] = React.useState<{ email: string; password: string } | null>(null);
+  const [adminOpen, setAdminOpen] = React.useState(false);
+  const lc = live?.company;
   const [tab, setTab] = React.useState(search?.get('tab') || 'users');
   const [activityUser, setActivityUser] = React.useState('all');
   const [drawer, setDrawer] = React.useState<CompanyMember | null>(null);
   const [confirm, confirmNode] = useConfirm();
-  const actions = useCompanyActions((_, patch) => setCompany(c => ({ ...c, ...patch })));
+  const actions = useCompanyActions((_, patch) => setCompany(c => ({ ...c, ...patch })), live ? run : undefined, setCreds);
 
   const admin = members.find(m => m.isAdmin);
   const active = members.filter(m => m.status === 'Active').length;
 
   const activity = React.useMemo(
     () =>
-      LOGS.filter((_, i) => i % 3 === 0).slice(0, 60).map((l, i) => {
+      live ? live.activity : LOGS.filter((_, i) => i % 3 === 0).slice(0, 60).map((l, i) => {
         const m = members[i % members.length];
         return { ...l, user: m.name, email: m.email, memberId: m.id };
       }),
-    [members]
+    [members, live]
   );
   const shownActivity = activityUser === 'all' ? activity : activity.filter(a => a.memberId === activityUser);
 
@@ -333,7 +443,17 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
       description: 'They are signed out of the portal and the Chrome extension within a minute. You can restore access later.',
       confirmLabel: 'Revoke access',
       destructive: true,
-      onConfirm: () => { setMembers(ms => ms.map(x => (x.id === m.id ? { ...x, status: 'Revoked' } : x))); toast.success(`Access revoked for ${m.name}`); },
+      onConfirm: () => {
+        if (live) { run(`/users/${encodeURIComponent(m.id)}`, 'PATCH', { type: m.memberType, action: 'revoke' }, `Access revoked for ${m.name}`); return; }
+        setMembers(ms => ms.map(x => (x.id === m.id ? { ...x, status: 'Revoked' } : x))); toast.success(`Access revoked for ${m.name}`);
+      },
+    });
+  const makeAdmin = (m: CompanyMember) =>
+    confirm({
+      title: `Make ${m.name} the company admin?`,
+      description: `${m.name} will manage this company's users. ${company.adminName || 'The current admin'} becomes a regular user.`,
+      confirmLabel: 'Make admin',
+      onConfirm: () => { run(coPath(company.id), 'PATCH', { action: 'set_admin', email: m.email }, `${m.name} is now the company admin`); },
     });
 
   const memberColumns = React.useMemo<ColumnDef<CompanyMember, any>[]>(
@@ -372,6 +492,7 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
                 <DropdownMenuContent align="end" className="w-44">
                   <DropdownMenuItem onClick={() => setDrawer(m)}><Eye className="h-4 w-4" /> View details</DropdownMenuItem>
                   <DropdownMenuItem onClick={() => { setActivityUser(m.id); setTab('activity'); }}><Activity className="h-4 w-4" /> View activity</DropdownMenuItem>
+                  {live && !lc?.shared && !m.isAdmin && m.memberType === 'external' && m.status === 'Active' && <DropdownMenuItem onClick={() => makeAdmin(m)}><Crown className="h-4 w-4" /> Make company admin</DropdownMenuItem>}
                   {!m.isAdmin && m.status === 'Active' && (
                     <>
                       <DropdownMenuSeparator />
@@ -386,7 +507,7 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
       },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
+    [live, lc?.shared, company.adminName]
   );
 
   const activityColumns = React.useMemo<ColumnDef<(typeof activity)[number], any>[]>(
@@ -410,9 +531,19 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
         actions={
           <>
             <Button variant="outline" asChild><a href={`mailto:${company.adminEmail}`}><Mail className="h-4 w-4" /> Contact admin</a></Button>
-            {company.status === 'Active' && <Button variant="outline" onClick={() => actions.suspend(company)}><PauseCircle className="h-4 w-4" /> Suspend company</Button>}
-            {(company.status === 'Suspended' || company.status === 'Revoked') && <Button onClick={() => actions.activate(company)}><PlayCircle className="h-4 w-4" /> Activate company</Button>}
-            {company.status === 'Pending' && <Button variant="outline" onClick={() => actions.resend(company)}><Send className="h-4 w-4" /> Resend invitation</Button>}
+            {company.status === 'Active' && !lc?.shared && <Button variant="outline" onClick={() => actions.suspend(company)}><PauseCircle className="h-4 w-4" /> Suspend company</Button>}
+            {(company.status === 'Suspended' || company.status === 'Revoked') && !lc?.shared && <Button onClick={() => actions.activate(company)}><PlayCircle className="h-4 w-4" /> Activate company</Button>}
+            {company.status === 'Pending' && company.adminEmail && <Button variant="outline" onClick={() => actions.resend(company)}><Send className="h-4 w-4" /> Resend invitation</Button>}
+            {live && company.status !== 'Revoked' && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild><Button variant="outline" size="icon" aria-label="More company actions"><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52">
+                  {!lc?.shared && <DropdownMenuItem onClick={() => setAdminOpen(true)}><Crown className="h-4 w-4" /> {company.adminEmail ? 'Change company admin' : 'Add company admin'}</DropdownMenuItem>}
+                  <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => actions.revoke(company)}><ShieldOff className="h-4 w-4" /> {lc?.shared ? 'Remove from practice' : 'Revoke access'}</DropdownMenuItem>
+                  {!lc?.shared && actions.remove && <DropdownMenuItem className="text-rose-700 focus:text-rose-700" onClick={() => actions.remove!(company, () => router.push(P('medical', '/external-companies')))}><Trash2 className="h-4 w-4" /> Delete permanently</DropdownMenuItem>}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </>
         }
       />
@@ -427,7 +558,7 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
           </div>
           {admin && <Button variant="ghost" size="sm" onClick={() => setDrawer(admin)}>Details</Button>}
         </div>
-        <StatCard label="Active users" value={active} icon={CheckCircle2} tone="teal" onClick={() => setTab('users')} />
+        <StatCard label="Active users" value={active} icon={CheckCircle2} tone="teal" onClick={() => setTab('users')} hint={lc?.shared ? 'Linked to your practice' : undefined} />
         <StatCard label="Total users" value={members.length} icon={Users} tone="slate" onClick={() => setTab('users')} />
       </div>
 
@@ -478,11 +609,12 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="rounded-xl border bg-card p-5 shadow-surface">
               <p className="mb-2 text-[15px] font-semibold">Basic information</p>
-              <InfoRow label="Company ID"><span className="font-mono text-xs">{company.id}</span></InfoRow>
+              <InfoRow label="Company ID"><span className="font-mono text-xs">{lc?.companyId ?? company.id}</span></InfoRow>
               <InfoRow label="Company name">{company.name}</InfoRow>
               <InfoRow label="Email domain">{company.domain}</InfoRow>
               <InfoRow label="Type">{company.type}</InfoRow>
               <InfoRow label="Status"><StatusBadge value={company.status} /></InfoRow>
+              {lc?.practiceNames && <InfoRow label="Practices">{lc.practiceNames.join(', ')}</InfoRow>}
             </div>
             <div className="rounded-xl border bg-card p-5 shadow-surface">
               <p className="mb-2 text-[15px] font-semibold">Timeline</p>
@@ -492,6 +624,21 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
               <InfoRow label="Invited by">{company.invitedBy}</InfoRow>
             </div>
           </div>
+          {lc && (
+            <div className="mt-4 flex items-start justify-between gap-4 rounded-xl border bg-card p-5 shadow-surface">
+              <div>
+                <Label htmlFor="submit-case" className="text-[15px] font-semibold">Case submission</Label>
+                <p className="mt-0.5 text-sm text-muted-foreground">Lets this company's users submit new cases to {lc.shared ? 'the practices it works with' : 'your practice'} from their portal.{lc.shared ? ' Shared with other practices, so only CaseMovers can change it.' : ''}</p>
+              </div>
+              <Switch
+                id="submit-case"
+                checked={lc.submitCase}
+                disabled={lc.shared}
+                onCheckedChange={v => { run(coPath(company.id), 'PATCH', { action: 'submit_case', enabled: v }, v ? 'Case submission turned on' : 'Case submission turned off'); }}
+                aria-label="Case submission"
+              />
+            </div>
+          )}
           <p className="mt-4 flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-800">
             <Info className="mt-0.5 h-4 w-4 shrink-0" /> Company access: only people with an @{company.domain} email can be added to this company, and they see only cases linked to it.
           </p>
@@ -533,6 +680,8 @@ export function ExternalCompanyDetail({ id }: { id: string }) {
       </Sheet>
       {confirmNode}
       {actions.node}
+      <CredentialsDialog creds={creds} onClose={() => setCreds(null)} title="New temporary password" />
+      {live && <SetAdminDialog company={adminOpen ? { id: company.id, name: company.name, domain: company.domain } : null} onClose={() => setAdminOpen(false)} onDone={r => r.tempPassword && setCreds({ email: r.email, password: r.tempPassword })} />}
     </div>
   );
 }

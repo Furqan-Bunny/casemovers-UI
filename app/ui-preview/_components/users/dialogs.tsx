@@ -62,7 +62,7 @@ export interface Credentials {
   emailFailed?: boolean;
 }
 
-export function CredentialsDialog({ creds, onClose }: { creds: Credentials | null; onClose: () => void }) {
+export function CredentialsDialog({ creds, onClose, title = 'User created' }: { creds: Credentials | null; onClose: () => void; title?: string }) {
   const [copied, setCopied] = React.useState<string | null>(null);
   const copy = (key: string, text: string) => {
     try {
@@ -88,7 +88,7 @@ export function CredentialsDialog({ creds, onClose }: { creds: Credentials | nul
     <Dialog open={!!creds} onOpenChange={o => !o && onClose()}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2"><KeyRound className="h-5 w-5 text-emerald-600" /> User created</DialogTitle>
+          <DialogTitle className="flex items-center gap-2"><KeyRound className="h-5 w-5 text-emerald-600" /> {title}</DialogTitle>
           <DialogDescription>Share these with {creds?.name}. They must set a new password at first sign-in.</DialogDescription>
         </DialogHeader>
         {creds?.emailFailed && (
@@ -184,6 +184,8 @@ export function TwoFactorDialog({
 
 export interface DashboardSource {
   id: string;
+  /** Live mode: which table the source lives in (internal | external | attorney | company). */
+  type?: string;
   name: string;
   email: string;
   role: string;
@@ -192,6 +194,9 @@ export interface DashboardSource {
   custom: boolean;
   dashboard: string;
 }
+
+/** Live mode: the sources (users and companies the viewer may copy from) come from the server instead of the sample data. */
+export const DashboardSourcesContext = React.createContext<DashboardSource[] | null>(null);
 
 export function dashboardSources(scope: 'admin' | 'medical'): DashboardSource[] {
   const users = DIR_USERS.filter(u => (scope === 'medical' ? u.kind !== 'attorney' && u.practiceIds.includes('c1') : true)).map(u => ({
@@ -235,7 +240,8 @@ export function CopyDashboardPicker({
 }) {
   const [q, setQ] = React.useState('');
   const [sel, setSel] = React.useState<DashboardSource | null>(null);
-  const all = React.useMemo(() => dashboardSources(scope).filter(s => s.id !== excludeId), [scope, excludeId]);
+  const liveSources = React.useContext(DashboardSourcesContext);
+  const all = React.useMemo(() => (liveSources ?? dashboardSources(scope)).filter(s => s.id !== excludeId), [liveSources, scope, excludeId]);
   const list = all.filter(s => [s.name, s.email, s.practice, s.role].join(' ').toLowerCase().includes(q.toLowerCase()));
   const cross = !!sel && !!targetPracticeIds?.length && !sel.practiceIds.some(p => targetPracticeIds.includes(p));
   return (
@@ -291,10 +297,15 @@ export function AssignDashboardDialog({
   targets,
   onClose,
   onAssigned,
+  live,
+  scope = 'admin',
 }: {
   targets: { id: string; name: string; practiceIds: string[] }[] | null;
   onClose: () => void;
   onAssigned: (ids: string[], name: string, mode: 'linked' | 'independent', source: string) => void;
+  /** Live mode: does the copy on the server and returns how many were assigned and who was skipped. */
+  live?: (src: DashboardSource, mode: 'linked' | 'independent', name: string) => Promise<{ ok: number; skipped: string[] } | null>;
+  scope?: 'admin' | 'medical';
 }) {
   const [mode, setMode] = React.useState<'linked' | 'independent'>('linked');
   const [customName, setCustomName] = React.useState('');
@@ -310,6 +321,16 @@ export function AssignDashboardDialog({
   const n = targets?.length || 0;
   const run = (src: DashboardSource) => {
     setBusy(true);
+    if (live) {
+      live(src, mode, customName).then(r => {
+        setBusy(false);
+        if (!r) return;
+        toast.success(`Assigned ${src.name}'s dashboard to ${r.ok} user${r.ok === 1 ? '' : 's'}`);
+        if (r.skipped.length) setResult(r);
+        else onClose();
+      });
+      return;
+    }
     setTimeout(() => {
       const ok = targets!.filter(t => t.practiceIds.some(p => src.practiceIds.includes(p)));
       const skipped = targets!.filter(t => !ok.includes(t)).map(t => t.name);
@@ -331,7 +352,7 @@ export function AssignDashboardDialog({
           <div className="space-y-3">
             <p className="flex items-center gap-2 text-sm"><Check className="h-4 w-4 text-emerald-600" /> Assigned to {result.ok} user{result.ok === 1 ? '' : 's'}.</p>
             <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900 ring-1 ring-inset ring-amber-600/25">
-              <p className="font-medium">Skipped {result.skipped.length}: different practice than the source</p>
+              <p className="font-medium">Skipped {result.skipped.length}{live ? '' : ': different practice than the source'}</p>
               <ul className="mt-1 list-disc pl-5 text-xs">{result.skipped.slice(0, 5).map(s => <li key={s}>{s}</li>)}</ul>
               {result.skipped.length > 5 && <p className="mt-1 text-xs">…and {result.skipped.length - 5} more</p>}
             </div>
@@ -366,7 +387,7 @@ export function AssignDashboardDialog({
                 </div>
               )}
             </div>
-            <CopyDashboardPicker scope="admin" targetPracticeIds={targets?.flatMap(t => t.practiceIds)} onCopy={run} confirmLabel="Assign dashboard" />
+            <CopyDashboardPicker scope={scope} targetPracticeIds={targets?.flatMap(t => t.practiceIds)} onCopy={run} confirmLabel="Assign dashboard" />
           </div>
         )}
       </DialogContent>
@@ -380,7 +401,7 @@ export function BulkResultDialog({
   result,
   onClose,
 }: {
-  result: null | { title: string; ok: string[]; skipped: { name: string; reason: string }[]; failed: { name: string; reason: string }[] };
+  result: null | { title: string; ok: string[]; skipped: { name: string; reason: string }[]; failed: { name: string; reason: string }[]; credentials?: { name: string; email: string; tempPassword: string }[] };
   onClose: () => void;
 }) {
   return (
@@ -401,6 +422,20 @@ export function BulkResultDialog({
             <div className="rounded-lg bg-amber-50 p-3 text-amber-900 ring-1 ring-inset ring-amber-600/25">
               <p className="font-medium">Skipped {result.skipped.length}</p>
               <ul className="mt-1 space-y-0.5 text-xs">{result.skipped.map(s => <li key={s.name}>{s.name}: {s.reason}</li>)}</ul>
+            </div>
+          )}
+          {!!result?.credentials?.length && (
+            <div className="rounded-lg border p-3">
+              <p className="font-medium">New temporary passwords</p>
+              <p className="mb-2 text-xs text-amber-800">Shown only now. Pass each one on; they must set a new password at first sign-in.</p>
+              <ul className="subtle-scroll max-h-48 space-y-1 overflow-y-auto text-xs">
+                {result.credentials.map(c => (
+                  <li key={c.email} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{c.name} · {c.email}</span>
+                    <code className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono">{c.tempPassword}</code>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
           {!!result?.failed.length && (

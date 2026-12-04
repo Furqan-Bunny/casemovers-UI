@@ -28,6 +28,7 @@ export function QueryBuilder({
   onClose,
   saved,
   onSavedChange,
+  live = false,
 }: {
   columns: QBColumn[];
   value: QBState;
@@ -35,6 +36,8 @@ export function QueryBuilder({
   onClose: () => void;
   saved: SavedFilter[];
   onSavedChange: (s: SavedFilter[]) => void;
+  /** Live mode: the parent saves to the database and shows the result. */
+  live?: boolean;
 }) {
   const [draft, setDraft] = React.useState<QBState>(() => (value.rules.length ? value : { join: value.join, rules: [newRule(columns[0])] }));
   const [saveName, setSaveName] = React.useState('');
@@ -125,7 +128,7 @@ export function QueryBuilder({
                 >
                   <Star className={cn('h-3.5 w-3.5', s.isDefault && 'fill-current')} />
                 </button>
-                <button className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-rose-600" title="Delete saved filter" onClick={() => { onSavedChange(saved.filter(x => x.id !== s.id)); toast('Saved filter deleted'); }}>
+                <button className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-rose-600" title="Delete saved filter" onClick={() => { onSavedChange(saved.filter(x => x.id !== s.id)); if (!live) toast('Saved filter deleted'); }}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </li>
@@ -140,7 +143,7 @@ export function QueryBuilder({
               onClick={() => {
                 onSavedChange([...saved, { id: `sf${Date.now()}`, name: saveName.trim(), join: draft.join, rules: activeRules(draft) }]);
                 setSaveName('');
-                toast.success('Saved (preview)');
+                if (!live) toast.success('Saved (preview)');
               }}
               aria-label="Save filter"
             >

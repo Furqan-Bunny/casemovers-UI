@@ -47,5 +47,7 @@ next-env.d.ts
 # /blueprints
 
 /RP Spine Extension/
-# Claude Code workspace (machine-local)
-.claude/
+
+# local PGlite database (db scripts)
+db/.local/
+/.next-qa/

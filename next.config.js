@@ -7,6 +7,10 @@ const nextConfig = {
     ignoreBuildErrors: true,
   },
   images: { unoptimized: true },
+  // Lets a production build run next to the dev server without sharing .next (QA builds).
+  distDir: process.env.NEXT_DIST_DIR || '.next',
+  // pg is loaded at runtime on the server (new UI test database), not bundled.
+  experimental: { serverComponentsExternalPackages: ['pg'] },
   // Standalone design-preview deploy: send the home page to the preview site.
   async redirects() {
     return process.env.NEXT_PUBLIC_UI_PREVIEW === '1'

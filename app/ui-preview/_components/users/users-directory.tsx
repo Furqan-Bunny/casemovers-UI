@@ -7,8 +7,8 @@ import type { ColumnDef } from '@tanstack/react-table';
 import { toast } from 'sonner';
 import {
   Users, UserCheck, Building2, MailPlus, Hospital, RefreshCw, Plus, ChevronDown, MoreHorizontal, Settings2, Eye, ShieldCheck, ShieldOff,
-  Mail, Ban, Trash2, RotateCcw, LayoutDashboard, SlidersHorizontal, Copy, Replace, XCircle, Scale, Briefcase, ExternalLink, Lock,
-  Building, Activity, Send, UserMinus, UserPlus,
+  Mail, Ban, Trash2, RotateCcw, LayoutDashboard, SlidersHorizontal, Copy, Replace, XCircle, Scale, Briefcase, ExternalLink, Lock, LockOpen,
+  Building, Activity, Send, UserMinus, UserPlus, KeyRound, Crown, FileInput,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -29,14 +29,35 @@ import { LOGS, PRACTICES, fmtDate, fmtDateTime, initials } from '../../_mock/dat
 import { P } from '../../_mock/nav';
 import { DIR_COMPANIES, DIR_USERS, INVITES, previewRoleFor, type DirCompany, type DirStatus, type DirUser, type Invite } from '../../_mock/users';
 import {
-  AssignDashboardDialog, BulkResultDialog, ConfirmDialog, CredentialsDialog, TwoFactorDialog, UserAvatar, makePassword,
-  type ConfirmState, type Credentials, type TwoFactorTarget,
+  AssignDashboardDialog, BulkResultDialog, ConfirmDialog, CredentialsDialog, DashboardSourcesContext, TwoFactorDialog, UserAvatar, makePassword,
+  type ConfirmState, type Credentials, type DashboardSource, type TwoFactorTarget,
 } from './dialogs';
 import { InviteDialog, ManageClientsDialog, type InviteKind, type InviteResult } from './invite-dialogs';
+import { liveFetch, useLiveAction } from '../live-api';
+import { openLivePreview } from './live-preview';
+import { SetAdminDialog } from '../admin/external-companies';
 
 import { Loader } from '@/components/ui/loader';
 type Scope = 'admin' | 'medical';
 type TabId = 'overview' | 'external' | 'internal' | 'companies' | 'invitations';
+
+/** Live mode (AWS database): everything the page shows, already scoped to the viewer by the server. */
+export interface DirectoryLive {
+  users: (DirUser & LockFields)[];
+  companies: LiveCo[];
+  invites: Invite[];
+  practices: { id: string; name: string }[];
+  lawFirms: { id: string; name: string; practiceIds: string[] }[];
+  practiceName: string | null;
+  sources: DashboardSource[];
+}
+type LiveCo = DirCompany & { submitCase?: boolean; shared?: boolean };
+/** Live mode: account lock (locked_at on the user's row). */
+type LockFields = { locked?: boolean; lockReason?: string | null; lockedBy?: string | null };
+const lockOf = (u: DirUser) => u as DirUser & LockFields;
+type BulkOut = { ok: string[]; skipped: { name: string; reason: string }[]; failed: { name: string; reason: string }[]; credentials?: { name: string; email: string; tempPassword: string }[] };
+const userPath = (u: { id: string }) => `/users/${encodeURIComponent(u.id)}`;
+const coPath = (c: { id: string }) => `/companies/${encodeURIComponent(c.id)}`;
 
 export function StatusBadge({ status }: { status: DirStatus | string }) {
   const cls: Record<string, string> = {
@@ -44,6 +65,7 @@ export function StatusBadge({ status }: { status: DirStatus | string }) {
     Pending: 'bg-blue-50 text-blue-700 ring-blue-600/20',
     Expired: 'bg-amber-50 text-amber-800 ring-amber-600/25',
     Revoked: 'bg-rose-50 text-rose-700 ring-rose-600/20',
+    Locked: 'bg-slate-800 text-white ring-slate-900/20',
   };
   return (
     <span className={cn('inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset', cls[status] || 'bg-slate-100 text-slate-700 ring-slate-500/15')}>
@@ -61,12 +83,25 @@ const kindLabel = (u: DirUser) => (u.kind === 'attorney' ? 'Attorney' : u.kind =
 const settingsHref = (scope: Scope, id: string, type: string) => P(scope, `/users/${id}/settings?type=${type}`);
 const typeParam = (u: DirUser) => (u.kind === 'attorney' ? 'attorney' : u.kind);
 
-export function UsersDirectory({ scope }: { scope: Scope }) {
+export function UsersDirectory({ scope, live: liveData }: { scope: Scope; live?: DirectoryLive }) {
   const router = useRouter();
   const isAdmin = scope === 'admin';
-  const [users, setUsers] = React.useState<DirUser[]>(() => (isAdmin ? DIR_USERS : DIR_USERS.filter(u => u.practiceIds.includes('c1') && u.kind !== 'attorney').concat(DIR_USERS.filter(u => u.kind === 'attorney' && u.practiceIds.includes('c1')))));
-  const [companies, setCompanies] = React.useState<DirCompany[]>(() => (isAdmin ? DIR_COMPANIES : DIR_COMPANIES.filter(c => c.practiceIds.includes('c1'))));
-  const [invites, setInvites] = React.useState<Invite[]>(() => (isAdmin ? INVITES : INVITES.filter(i => i.practiceId === 'c1')));
+  const isLive = !!liveData;
+  const run = useLiveAction();
+  const practiceList = liveData?.practices ?? PRACTICES;
+  const practiceName = liveData ? liveData.practiceName ?? '' : PRACTICES[0].name;
+  const [users, setUsers] = React.useState<DirUser[]>(() => liveData?.users ?? (isAdmin ? DIR_USERS : DIR_USERS.filter(u => u.practiceIds.includes('c1') && u.kind !== 'attorney').concat(DIR_USERS.filter(u => u.kind === 'attorney' && u.practiceIds.includes('c1')))));
+  const [companies, setCompanies] = React.useState<LiveCo[]>(() => liveData?.companies ?? (isAdmin ? DIR_COMPANIES : DIR_COMPANIES.filter(c => c.practiceIds.includes('c1'))));
+  const [invites, setInvites] = React.useState<Invite[]>(() => liveData?.invites ?? (isAdmin ? INVITES : INVITES.filter(i => i.practiceId === 'c1')));
+  React.useEffect(() => {
+    if (!liveData) return;
+    setUsers(liveData.users);
+    setCompanies(liveData.companies);
+    setInvites(liveData.invites);
+  }, [liveData]);
+  const [busy, setBusy] = React.useState(false);
+  const [credsTitle, setCredsTitle] = React.useState<string | undefined>(undefined);
+  const [setAdminFor, setSetAdminFor] = React.useState<{ id: string; name: string; domain: string } | null>(null);
   const [tab, setTab] = React.useState<TabId>('external');
   const [refreshing, setRefreshing] = React.useState(false);
 
@@ -94,12 +129,82 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
   const askDelete = (name: string, run: () => void) =>
     setConfirm({ title: `Delete ${name} permanently?`, description: 'This removes the account and its dashboard settings. Activity logs are kept for HIPAA. This cannot be undone.', confirmLabel: 'Delete permanently', destructive: true, onConfirm: run });
 
-  const revokeUser = (u: DirUser) => askRevoke(u.name, () => { patchUser(u.id, { status: 'Revoked' }); toast.success(`Access revoked for ${u.name}`); });
-  const restoreUser = (u: DirUser) => { patchUser(u.id, { status: 'Active' }); toast.success(`Access restored for ${u.name}`); };
-  const deleteUser = (u: DirUser) => askDelete(u.name, () => { setUsers(us => us.filter(x => x.id !== u.id)); toast.success(`${u.name} deleted`); });
+  const showCreds = (title: string, r: { name?: string | null; email?: string | null; tempPassword?: string | null } | null, fallbackName: string) => {
+    if (!r?.tempPassword || !r.email) return;
+    setCredsTitle(title);
+    setCreds({ name: r.name || fallbackName, email: r.email, password: r.tempPassword });
+  };
+  const shared = (u: DirUser) => !isAdmin && u.practiceIds.length > 1;
+  const revokeUser = (u: DirUser) =>
+    isLive
+      ? shared(u)
+        ? setConfirm({ title: `Remove ${u.name} from ${practiceName}?`, description: 'This person also works with other practices, so only their access to your practice is removed. Their account stays.', confirmLabel: 'Remove from practice', destructive: true, onConfirm: () => { run(userPath(u), 'PATCH', { type: u.kind, action: 'revoke' }, `${u.name} removed from your practice`); } })
+        : askRevoke(u.name, () => { run(userPath(u), 'PATCH', { type: u.kind, action: 'revoke' }, `Access revoked for ${u.name}`); })
+      : askRevoke(u.name, () => { patchUser(u.id, { status: 'Revoked' }); toast.success(`Access revoked for ${u.name}`); });
+  const restoreUser = (u: DirUser) => {
+    if (isLive) { run(userPath(u), 'PATCH', { type: u.kind, action: 'restore' }, `Access restored for ${u.name}`); return; }
+    patchUser(u.id, { status: 'Active' }); toast.success(`Access restored for ${u.name}`);
+  };
+  // Lock: a temporary block that keeps the account. Admins lock anyone; a practice locks its own internal staff.
+  const canLock = (u: DirUser) => isAdmin || (u.kind === 'internal' && !shared(u));
+  const lockPath = (u: DirUser) => `${userPath(u)}/lock`;
+  const lockUser = (u: DirUser) =>
+    setConfirm({
+      title: `Lock ${u.name}?`,
+      description: 'They are signed out of the portal and the extension right away and cannot sign in until the account is unlocked. Their settings and history are kept.',
+      confirmLabel: 'Lock account',
+      destructive: true,
+      onConfirm: () => { run<{ sessionsEnded: number }>(lockPath(u), 'POST', { type: u.kind, lock: true }, r => `${u.name} locked${r.sessionsEnded ? ` and signed out of ${r.sessionsEnded} session${r.sessionsEnded === 1 ? '' : 's'}` : ''}`); },
+    });
+  const unlockUser = (u: DirUser) => { run(lockPath(u), 'POST', { type: u.kind, lock: false }, `${u.name} unlocked. They can sign in with their existing password.`); };
+  const deleteUser = (u: DirUser) =>
+    isLive
+      ? shared(u)
+        ? setConfirm({ title: `Remove ${u.name} from ${practiceName}?`, description: 'This person also works with other practices, so only their link to your practice is removed. Their account stays.', confirmLabel: 'Remove from practice', destructive: true, onConfirm: () => { run(`${userPath(u)}?type=${u.kind}`, 'DELETE', undefined, `${u.name} removed from your practice`); } })
+        : askDelete(u.name, () => { run(`${userPath(u)}?type=${u.kind}`, 'DELETE', undefined, `${u.name} deleted`); })
+      : askDelete(u.name, () => { setUsers(us => us.filter(x => x.id !== u.id)); toast.success(`${u.name} deleted`); });
+  const resendUser = async (u: { id: string; name: string; email: string; kind: string }) => {
+    if (!isLive) return resend(u.name, u.email);
+    const r = await run<{ name: string; email: string; tempPassword: string }>(userPath(u), 'PATCH', { type: u.kind, action: 'resend' }, `Invitation renewed for ${u.email}`);
+    showCreds('Invitation renewed', r, u.name);
+  };
+  const resetPassword = (u: DirUser) =>
+    setConfirm({
+      title: `Reset the password for ${u.name}?`,
+      description: 'Their current password stops working and they are signed out everywhere. You get a temporary password to pass on; they must change it at sign-in.',
+      confirmLabel: 'Reset password',
+      destructive: true,
+      onConfirm: async () => {
+        const r = await run<{ name: string; email: string; tempPassword: string }>(userPath(u), 'PATCH', { type: u.kind, action: 'reset_password' }, `Password reset for ${u.name}`);
+        showCreds('Password reset', r, u.name);
+      },
+    });
   const resend = (name: string, email: string) => toast.success(`Invitation re-sent to ${email}`, { description: `${name} gets a new temporary password.` });
+  const resendCompany = async (c: DirCompany) => {
+    if (!isLive) return resend(c.name, c.adminEmail || c.domain);
+    const r = await run<{ name: string; email: string; tempPassword: string }>(coPath(c), 'PATCH', { action: 'resend' }, `Invitation renewed for ${c.adminEmail}`);
+    showCreds('Invitation renewed', r, c.adminName || c.name);
+  };
+  const coAction = (c: DirCompany, action: string, ok: string) => run(coPath(c), 'PATCH', { action }, ok);
 
-  const onCreated = (r: InviteResult) => {
+  const onCreated = async (r: InviteResult) => {
+    if (isLive) {
+      setBusy(true);
+      const out = r.kind === 'company'
+        ? await run<{ name: string; email: string | null; adminName: string | null; tempPassword: string | null }>('/companies', 'POST', {
+            name: r.name, domain: r.domain, type: r.companyType, adminName: r.adminName ?? '', adminEmail: r.email, adminPhone: r.phone, practiceIds: r.practiceIds, dashboard: r.dashboardSource,
+          }, `${r.name} created`)
+        : await run<{ name: string; email: string; tempPassword: string }>('/users', 'POST', {
+            kind: r.kind, name: r.name, email: r.email, phone: r.phone, role: r.role, practiceId: r.practiceIds[0], practiceIds: r.practiceIds, companyId: r.companyId, lawFirmId: r.lawFirmId,
+          }, `Invitation created for ${r.email}`);
+      setBusy(false);
+      if (!out) return;
+      setInvite(null);
+      setTab(r.kind === 'company' ? 'companies' : r.kind === 'internal' ? 'internal' : 'external');
+      const o = out as { name?: string | null; adminName?: string | null; email?: string | null; tempPassword?: string | null };
+      showCreds(r.kind === 'company' ? 'Company created' : 'User created', { name: r.kind === 'company' ? o.adminName : o.name, email: o.email, tempPassword: o.tempPassword }, r.name);
+      return;
+    }
     const id = `new-${Date.now()}`;
     const now = new Date().toISOString();
     if (r.kind === 'company') {
@@ -122,7 +227,33 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
   };
 
   /* ---------- bulk ---------- */
+  const bulkLive = async (title: string, body: Record<string, unknown>, clear: () => void) => {
+    const r = await run<BulkOut>('/users/bulk', 'POST', body);
+    if (r) setResult({ title, ...r });
+    clear();
+  };
+  const targetsOf = (rows: DirUser[]) => rows.map(r => ({ id: r.id, type: r.kind, name: r.name }));
+  const bulkCompanies = async (title: string, rows: DirCompany[], body: (c: DirCompany) => Record<string, unknown> | string, clear: () => void) => {
+    const out: BulkOut = { ok: [], skipped: [], failed: [] };
+    for (const c of rows) {
+      const b = body(c);
+      if (typeof b === 'string') { out.skipped.push({ name: c.name, reason: b }); continue; }
+      try { await liveFetch(coPath(c), 'PATCH', b); out.ok.push(c.name); } catch (e) { out.failed.push({ name: c.name, reason: e instanceof Error ? e.message : 'failed' }); }
+    }
+    router.refresh();
+    setResult({ title, ...out });
+    clear();
+  };
   const bulk2fa = (rows: { id: string; name: string; status: DirStatus; phone?: string; mfa: boolean }[], on: boolean, isCompany: boolean, clear: () => void) => {
+    if (isLive) {
+      const title = on ? 'Turn on two-step sign-in' : 'Turn off two-step sign-in';
+      if (isCompany) {
+        bulkCompanies(title, companies.filter(c => rows.some(r => r.id === c.id)), c => (c.status !== 'Active' ? 'not active' : { action: 'mfa', enabled: on }), clear);
+        return;
+      }
+      bulkLive(title, { action: on ? 'mfa_on' : 'mfa_off', targets: targetsOf(users.filter(u => rows.some(r => r.id === u.id))) }, clear);
+      return;
+    }
     const ok: string[] = [];
     const skipped: { name: string; reason: string }[] = [];
     rows.forEach(r => {
@@ -165,7 +296,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
             <DropdownMenuItem onClick={() => bulk2fa(rows, false, false, clear)}><ShieldOff className="h-4 w-4" /> Turn off</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-        <Button size="sm" variant="outline" disabled={!pending.length} onClick={() => { toast.success(`Re-sent ${pending.length} invitation${pending.length === 1 ? '' : 's'}`); clear(); }}>
+        <Button size="sm" variant="outline" disabled={!pending.length} onClick={() => { if (isLive) { bulkLive('Resend invitations', { action: 'resend', targets: targetsOf(pending) }, clear); return; } toast.success(`Re-sent ${pending.length} invitation${pending.length === 1 ? '' : 's'}`); clear(); }}>
           <Mail className="h-3.5 w-3.5" /> Resend invite{pending.length ? ` (${pending.length})` : ''}
         </Button>
         <Button
@@ -173,7 +304,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
           variant="outline"
           className="text-rose-700 hover:bg-rose-50"
           disabled={!active.length}
-          onClick={() => askRevoke(`${active.length} user${active.length === 1 ? '' : 's'}`, () => { setUsers(us => us.map(u => (active.some(a => a.id === u.id) ? { ...u, status: 'Revoked' } : u))); toast.success(`Access revoked for ${active.length}`); clear(); })}
+          onClick={() => askRevoke(`${active.length} user${active.length === 1 ? '' : 's'}`, () => { if (isLive) { bulkLive('Disable access', { action: 'revoke', targets: targetsOf(active) }, clear); return; } setUsers(us => us.map(u => (active.some(a => a.id === u.id) ? { ...u, status: 'Revoked' } : u))); toast.success(`Access revoked for ${active.length}`); clear(); })}
         >
           <Ban className="h-3.5 w-3.5" /> Disable
         </Button>
@@ -217,7 +348,15 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
     ),
   };
   const roleCol: ColumnDef<DirUser, any> = { accessorKey: 'role', header: 'Role', meta: { title: 'Role' }, cell: ({ getValue }) => <Badge variant="neutral">{getValue()}</Badge> };
-  const statusCol: ColumnDef<DirUser, any> = { accessorKey: 'status', header: 'Status', meta: { title: 'Status' }, cell: ({ getValue }) => <StatusBadge status={getValue()} /> };
+  const statusCol: ColumnDef<DirUser, any> = {
+    accessorKey: 'status', header: 'Status', meta: { title: 'Status' },
+    cell: ({ row }) => (
+      <span className="flex flex-wrap items-center gap-1">
+        <StatusBadge status={row.original.status} />
+        {lockOf(row.original).locked && <span title={lockOf(row.original).lockReason || `Locked by ${lockOf(row.original).lockedBy || 'an administrator'}`}><StatusBadge status="Locked" /></span>}
+      </span>
+    ),
+  };
   const mfaCol: ColumnDef<DirUser, any> = { id: 'mfa', accessorFn: u => (u.mfa ? 'On' : 'Off'), header: '2FA', meta: { title: 'Two-step sign-in' }, cell: ({ row }) => <MfaBadge on={row.original.mfa} /> };
   const dashCol: ColumnDef<DirUser, any> = {
     id: 'dashboard',
@@ -236,6 +375,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
             confirmLabel: 'Remove dashboard',
             destructive: true,
             onConfirm: () => {
+              if (isLive) { run(userPath(row.original), 'PATCH', { type: row.original.kind, action: 'remove_custom' }, 'Custom dashboard removed'); return; }
               patchUser(row.original.id, { hasCustom: false, customName: undefined, copiedFrom: undefined, dashboards: [{ name: row.original.kind === 'internal' ? 'Front desk' : 'External – provider', source: 'Role-based', boards: 2, practice: row.original.practices[0] }] });
               toast.success('Custom dashboard removed');
             },
@@ -271,8 +411,8 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
             <DropdownMenuLabel className="truncate text-xs text-muted-foreground">{u.name}</DropdownMenuLabel>
             <DropdownMenuItem onClick={() => router.push(settingsHref(scope, u.id, typeParam(u)))}><Settings2 className="h-4 w-4" /> User settings</DropdownMenuItem>
             <DropdownMenuItem onClick={() => setDrawer(u)}><Activity className="h-4 w-4" /> View details</DropdownMenuItem>
-            {isAdmin && u.status !== 'Revoked' && <DropdownMenuItem onClick={() => setLive(u)}><Eye className="h-4 w-4" /> Live preview</DropdownMenuItem>}
-            {u.status === 'Active' && (
+            {isAdmin && (isLive ? u.status === 'Active' && !lockOf(u).locked : u.status !== 'Revoked') && <DropdownMenuItem onClick={() => (isLive ? void openLivePreview(u.kind, u.id, u.name) : setLive(u))}><Eye className="h-4 w-4" /> Live preview</DropdownMenuItem>}
+            {u.status === 'Active' && !(isLive && shared(u)) && (
               <DropdownMenuItem onClick={() => setMfa({ id: u.id, name: u.name, email: u.email, typeLabel: kindLabel(u), mfa: u.mfa, phone: u.phone })}>
                 <ShieldCheck className="h-4 w-4" /> {u.mfa ? 'Manage 2FA' : 'Turn on 2FA'}
               </DropdownMenuItem>
@@ -280,11 +420,15 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
             {isAdmin && att && u.status !== 'Revoked' && (
               <DropdownMenuItem onClick={() => setClients({ id: u.id, name: u.name, kindLabel: 'attorney', practiceIds: u.practiceIds })}><Building className="h-4 w-4" /> Add practice</DropdownMenuItem>
             )}
-            {(u.status === 'Pending' || u.status === 'Expired') && <DropdownMenuItem onClick={() => resend(u.name, u.email)}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
+            {(u.status === 'Pending' || u.status === 'Expired') && <DropdownMenuItem onClick={() => resendUser(u)}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
+            {isLive && u.status === 'Active' && !shared(u) && <DropdownMenuItem onClick={() => resetPassword(u)}><KeyRound className="h-4 w-4" /> Reset password</DropdownMenuItem>}
             <DropdownMenuSeparator />
+            {isLive && canLock(u) && (lockOf(u).locked
+              ? <DropdownMenuItem onClick={() => unlockUser(u)}><LockOpen className="h-4 w-4" /> Unlock account</DropdownMenuItem>
+              : <DropdownMenuItem onClick={() => lockUser(u)}><Lock className="h-4 w-4" /> Lock account</DropdownMenuItem>)}
             {u.status === 'Active' && <DropdownMenuItem className="text-rose-700 focus:text-rose-800" onClick={() => revokeUser(u)}><Ban className="h-4 w-4" /> Revoke access</DropdownMenuItem>}
             {u.status === 'Revoked' && <DropdownMenuItem onClick={() => restoreUser(u)}><RotateCcw className="h-4 w-4" /> Restore access</DropdownMenuItem>}
-            <DropdownMenuItem className="text-rose-700 focus:text-rose-800" onClick={() => deleteUser(u)}><Trash2 className="h-4 w-4" /> Delete permanently</DropdownMenuItem>
+            <DropdownMenuItem className="text-rose-700 focus:text-rose-800" onClick={() => deleteUser(u)}><Trash2 className="h-4 w-4" /> {isLive && shared(u) ? 'Remove from practice' : 'Delete permanently'}</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -321,7 +465,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
     actionsCol,
   ];
 
-  const companyCols: ColumnDef<DirCompany, any>[] = [
+  const companyCols: ColumnDef<LiveCo, any>[] = [
     {
       id: 'company',
       accessorFn: c => `${c.name} ${c.adminEmail || ''}`,
@@ -339,7 +483,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       ),
     },
     ...(isAdmin
-      ? [{ id: 'practice', accessorFn: (c: DirCompany) => c.practices, header: 'Practices', meta: { title: 'Practices', filterable: false }, cell: ({ row }: any) => <div className="text-sm">{row.original.practices.map((p: string) => <p key={p}>{p}</p>)}</div> } as ColumnDef<DirCompany, any>]
+      ? [{ id: 'practice', accessorFn: (c: DirCompany) => c.practices, header: 'Practices', meta: { title: 'Practices', filterable: false }, cell: ({ row }: any) => <div className="text-sm">{row.original.practices.map((p: string) => <p key={p}>{p}</p>)}</div> } as ColumnDef<LiveCo, any>]
       : []),
     { accessorKey: 'type', header: 'Type', meta: { title: 'Type' } },
     { accessorKey: 'status', header: 'Status', meta: { title: 'Status' }, cell: ({ getValue }) => <StatusBadge status={getValue()} /> },
@@ -361,7 +505,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
     },
     { accessorKey: 'totalUsers', header: () => <span className="block text-right">Total users</span>, meta: { title: 'Total users' }, cell: ({ getValue }) => <span className="block text-right tabular">{getValue()}</span> },
     { accessorKey: 'activeUsers', header: () => <span className="block text-right">Active users</span>, meta: { title: 'Active users' }, cell: ({ getValue }) => <span className="block text-right tabular">{getValue()}</span> },
-    ...(!isAdmin ? [{ accessorKey: 'joined', header: 'Joined', meta: { title: 'Joined' }, cell: ({ getValue }: any) => <span className="tabular text-sm">{fmtDate(getValue())}</span> } as ColumnDef<DirCompany, any>] : []),
+    ...(!isAdmin ? [{ accessorKey: 'joined', header: 'Joined', meta: { title: 'Joined' }, cell: ({ getValue }: any) => <span className="tabular text-sm">{fmtDate(getValue())}</span> } as ColumnDef<LiveCo, any>] : []),
     {
       id: 'actions',
       header: () => <span className="sr-only">Actions</span>,
@@ -375,17 +519,19 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
               <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Actions for ${c.name}`}><MoreHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-52">
                 <DropdownMenuItem onClick={() => router.push(settingsHref(scope, c.id, 'company'))}><Settings2 className="h-4 w-4" /> Company settings</DropdownMenuItem>
-                {c.status === 'Active' && c.adminEmail && (
-                  <DropdownMenuItem onClick={() => setMfa({ id: c.id, name: c.adminName || c.name, email: c.adminEmail!, typeLabel: 'Company admin', mfa: c.mfa, phone: c.mfa ? '+1 404 555 0190' : '' })}>
+                {c.status === 'Active' && c.adminEmail && (!isLive || isAdmin || !c.shared) && (
+                  <DropdownMenuItem onClick={() => setMfa({ id: c.id, name: c.adminName || c.name, email: c.adminEmail!, typeLabel: 'Company admin', mfa: c.mfa, phone: isLive ? '' : c.mfa ? '+1 404 555 0190' : '' })}>
                     <ShieldCheck className="h-4 w-4" /> {c.mfa ? 'Manage 2FA' : 'Turn on 2FA'}
                   </DropdownMenuItem>
                 )}
                 {isAdmin && c.status !== 'Revoked' && <DropdownMenuItem onClick={() => setClients({ id: c.id, name: c.name, kindLabel: 'company', practiceIds: c.practiceIds })}><Building className="h-4 w-4" /> Add practice</DropdownMenuItem>}
-                {c.status === 'Pending' && <DropdownMenuItem onClick={() => resend(c.name, c.adminEmail || c.domain)}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
+                {c.status === 'Pending' && c.adminEmail && <DropdownMenuItem onClick={() => resendCompany(c)}><Mail className="h-4 w-4" /> Resend invite</DropdownMenuItem>}
+                {isLive && c.status !== 'Revoked' && (isAdmin || !c.shared) && <DropdownMenuItem onClick={() => setSetAdminFor({ id: c.id, name: c.name, domain: c.domain })}><Crown className="h-4 w-4" /> {c.adminEmail ? 'Change company admin' : 'Add company admin'}</DropdownMenuItem>}
+                {isLive && (isAdmin || !c.shared) && <DropdownMenuItem onClick={() => run(coPath(c), 'PATCH', { action: 'submit_case', enabled: !c.submitCase }, c.submitCase ? `Case submission turned off for ${c.name}` : `Case submission turned on for ${c.name}`)}><FileInput className="h-4 w-4" /> {c.submitCase ? 'Turn off case submission' : 'Turn on case submission'}</DropdownMenuItem>}
                 <DropdownMenuSeparator />
-                {c.status === 'Active' && <DropdownMenuItem className="text-rose-700" onClick={() => askRevoke(c.name, () => { patchCompany(c.id, { status: 'Revoked' }); toast.success(`Access revoked for ${c.name}`); })}><Ban className="h-4 w-4" /> Revoke access</DropdownMenuItem>}
-                {c.status === 'Revoked' && <DropdownMenuItem onClick={() => { patchCompany(c.id, { status: 'Active' }); toast.success(`Access restored for ${c.name}`); }}><RotateCcw className="h-4 w-4" /> Restore access</DropdownMenuItem>}
-                <DropdownMenuItem className="text-rose-700" onClick={() => askDelete(c.name, () => { setCompanies(cs => cs.filter(x => x.id !== c.id)); toast.success(`${c.name} deleted`); })}><Trash2 className="h-4 w-4" /> Delete permanently</DropdownMenuItem>
+                {c.status === 'Active' && <DropdownMenuItem className="text-rose-700" onClick={() => askRevoke(c.name, () => { if (isLive) { coAction(c, 'revoke', !isAdmin && c.shared ? `${c.name} removed from your practice` : `Access revoked for ${c.name}`); return; } patchCompany(c.id, { status: 'Revoked' }); toast.success(`Access revoked for ${c.name}`); })}><Ban className="h-4 w-4" /> {isLive && !isAdmin && c.shared ? 'Remove from practice' : 'Revoke access'}</DropdownMenuItem>}
+                {c.status === 'Revoked' && (!isLive || isAdmin || !c.shared) && <DropdownMenuItem onClick={() => { if (isLive) { coAction(c, 'activate', `Access restored for ${c.name}`); return; } patchCompany(c.id, { status: 'Active' }); toast.success(`Access restored for ${c.name}`); }}><RotateCcw className="h-4 w-4" /> Restore access</DropdownMenuItem>}
+                {(!isLive || isAdmin || !c.shared) && <DropdownMenuItem className="text-rose-700" onClick={() => askDelete(c.name, () => { if (isLive) { run(coPath(c), 'DELETE', undefined, `${c.name} deleted`); return; } setCompanies(cs => cs.filter(x => x.id !== c.id)); toast.success(`${c.name} deleted`); })}><Trash2 className="h-4 w-4" /> Delete permanently</DropdownMenuItem>}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -408,15 +554,25 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       enableHiding: false,
       cell: ({ row }) => {
         const i = row.original;
-        const canResend = isAdmin || i.type === 'External user';
+        const canResend = isLive ? i.email !== '(admin added later)' : isAdmin || i.type === 'External user';
+        const [, ikind, iid] = i.id.split(':');
+        const doResend = () => {
+          if (!isLive) return resend(i.name, i.email);
+          if (ikind === 'company') { const c = companies.find(x => x.id === iid); if (c) resendCompany(c); return; }
+          resendUser({ id: iid, name: i.name, email: i.email, kind: ikind });
+        };
+        const doCancel = () => {
+          if (!isLive) { setInvites(iv => iv.filter(x => x.id !== i.id)); toast.success('Invitation cancelled'); return; }
+          run(ikind === 'company' ? `/companies/${encodeURIComponent(iid)}` : `/users/${encodeURIComponent(iid)}?type=${ikind}`, 'DELETE', undefined, 'Invitation cancelled');
+        };
         return (
           <div className="flex justify-end gap-1">
-            {canResend && <Button size="sm" variant="ghost" onClick={() => resend(i.name, i.email)}><Send className="h-3.5 w-3.5" /> Resend</Button>}
+            {canResend && <Button size="sm" variant="ghost" onClick={doResend}><Send className="h-3.5 w-3.5" /> Resend</Button>}
             <Button
               size="sm"
               variant="ghost"
               className="text-rose-700 hover:bg-rose-50"
-              onClick={() => setConfirm({ title: `Cancel the invitation for ${i.name}?`, description: 'The link in their email stops working. You can invite them again later.', confirmLabel: 'Cancel invitation', destructive: true, onConfirm: () => { setInvites(iv => iv.filter(x => x.id !== i.id)); toast.success('Invitation cancelled'); } })}
+              onClick={() => setConfirm({ title: `Cancel the invitation for ${i.name}?`, description: isLive ? 'The pending account is removed and the link in their email stops working. You can invite them again later.' : 'The link in their email stops working. You can invite them again later.', confirmLabel: 'Cancel invitation', destructive: true, onConfirm: doCancel })}
             >
               <XCircle className="h-3.5 w-3.5" /> Cancel
             </Button>
@@ -427,7 +583,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
   ];
 
   const statusOptions = ['Active', 'Pending', 'Expired', 'Revoked'].map(s => ({ label: s, value: s }));
-  const practiceOptions = PRACTICES.map(p => ({ label: p.name, value: p.name }));
+  const practiceOptions = practiceList.map(p => ({ label: p.name, value: p.name }));
   const userFacets = (withType: boolean) => [
     ...(withType ? [{ columnId: 'type', title: 'Type' }] : []),
     ...(isAdmin ? [{ columnId: 'practice', title: 'Practice', options: practiceOptions }] : []),
@@ -463,16 +619,22 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
     { label: 'Company admins', people: companies.filter(c => c.adminEmail).length },
   ];
 
+  const inviteLive = React.useMemo(
+    () => (liveData ? { practices: liveData.practices, companies: companies.map(c => ({ id: c.id, name: c.name, practiceIds: c.practiceIds, status: c.status })), lawFirms: liveData.lawFirms, users: users.map(u => ({ email: u.email, name: u.name, status: u.status })) } : undefined),
+    [liveData, companies, users]
+  );
+
   return (
+    <DashboardSourcesContext.Provider value={liveData?.sources ?? null}>
     <div>
       <PageHeader
         title={isAdmin ? 'Users' : 'User management'}
-        description={isAdmin ? 'Everyone with access across all practices and partners: invites, two-step sign-in, dashboards and access.' : `People and partner companies with access to ${PRACTICES[0].name}.`}
+        description={isAdmin ? 'Everyone with access across all practices and partners: invites, two-step sign-in, dashboards and access.' : `People and partner companies with access to ${practiceName}.`}
         actions={
           <>
             <Button
               variant="outline"
-              onClick={() => { setRefreshing(true); setTimeout(() => { setRefreshing(false); toast('Users refreshed'); }, 700); }}
+              onClick={() => { if (isLive) { router.refresh(); toast('Users refreshed'); return; } setRefreshing(true); setTimeout(() => { setRefreshing(false); toast('Users refreshed'); }, 700); }}
               aria-label="Refresh users"
             >
               {refreshing ? <Loader className="h-4 w-4" /> : <RefreshCw className="h-4 w-4" />} Refresh
@@ -494,7 +656,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       <div className={cn('mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2', isAdmin ? 'xl:grid-cols-5' : 'xl:grid-cols-4')}>
         <StatCard label="Total users" value={users.length} icon={Users} hint={`${external.length} external · ${internal.length} internal`} onClick={() => setTab('external')} />
         <StatCard label="Active users" value={users.filter(u => u.status === 'Active').length} icon={UserCheck} tone="teal" hint={`${Math.round((users.filter(u => u.status === 'Active').length / Math.max(1, users.length)) * 100)}% of all`} onClick={() => setTab('overview')} />
-        {isAdmin && <StatCard label="Medical practices" value={PRACTICES.length} icon={Hospital} tone="slate" href={P('admin', '/clients')} hint="Open clients" />}
+        {isAdmin && <StatCard label="Medical practices" value={practiceList.length} icon={Hospital} tone="slate" href={P('admin', '/clients')} hint="Open clients" />}
         <StatCard label="Companies" value={companies.length} icon={Building2} tone="slate" hint={`${companies.filter(c => c.status === 'Active').length} active`} onClick={() => setTab('companies')} />
         <StatCard label="Pending invites" value={pendingInvites} icon={MailPlus} tone="amber" hint="Not accepted yet" onClick={() => setTab('invitations')} />
       </div>
@@ -548,7 +710,7 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
                 </ol>
               </ChartCard>
             </div>
-            <ChartCard title="People by type" description={isAdmin ? 'All practices' : PRACTICES[0].name} className="lg:col-span-3">
+            <ChartCard title="People by type" description={isAdmin ? 'All practices' : practiceName} className="lg:col-span-3">
               <Bars data={byType} keys={[{ key: 'people', name: 'People' }]} height={180} />
             </ChartCard>
           </div>
@@ -613,8 +775,21 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
                   </DropdownMenu>
                 )}
                 <Button size="sm" variant="outline" onClick={() => bulk2fa(rows.map(r => ({ id: r.id, name: r.name, status: r.status, phone: r.adminEmail ? '+1' : '', mfa: r.mfa })), true, true, clear)}><ShieldCheck className="h-3.5 w-3.5" /> Turn on 2FA</Button>
-                <Button size="sm" variant="outline" onClick={() => { toast.success(`Re-sent ${rows.filter(r => r.status === 'Pending').length} invitation(s)`); clear(); }}><Mail className="h-3.5 w-3.5" /> Resend invite</Button>
-                <Button size="sm" variant="outline" className="text-rose-700 hover:bg-rose-50" onClick={() => askRevoke(`${rows.length} compan${rows.length === 1 ? 'y' : 'ies'}`, () => { setCompanies(cs => cs.map(c => (rows.some(r => r.id === c.id) ? { ...c, status: 'Revoked' } : c))); clear(); })}><Ban className="h-3.5 w-3.5" /> Disable</Button>
+                <Button size="sm" variant="outline" onClick={() => {
+                  if (isLive) {
+                    (async () => {
+                      const out: BulkOut = { ok: [], skipped: [], failed: [], credentials: [] };
+                      for (const c of rows) {
+                        if (c.status !== 'Pending' || !c.adminEmail) { out.skipped.push({ name: c.name, reason: c.adminEmail ? 'not pending' : 'no admin yet' }); continue; }
+                        try { const r = await liveFetch<{ name: string; email: string; tempPassword: string }>(coPath(c), 'PATCH', { action: 'resend' }); out.ok.push(c.name); out.credentials!.push({ name: r.name || c.name, email: r.email, tempPassword: r.tempPassword }); } catch (e) { out.failed.push({ name: c.name, reason: e instanceof Error ? e.message : 'failed' }); }
+                      }
+                      router.refresh(); setResult({ title: 'Resend invitations', ...out }); clear();
+                    })();
+                    return;
+                  }
+                  toast.success(`Re-sent ${rows.filter(r => r.status === 'Pending').length} invitation(s)`); clear();
+                }}><Mail className="h-3.5 w-3.5" /> Resend invite</Button>
+                <Button size="sm" variant="outline" className="text-rose-700 hover:bg-rose-50" onClick={() => askRevoke(`${rows.length} compan${rows.length === 1 ? 'y' : 'ies'}`, () => { if (isLive) { bulkCompanies('Disable access', rows, c => (c.status === 'Revoked' ? 'already revoked' : { action: 'revoke' }), clear); return; } setCompanies(cs => cs.map(c => (rows.some(r => r.id === c.id) ? { ...c, status: 'Revoked' } : c))); clear(); })}><Ban className="h-3.5 w-3.5" /> Disable</Button>
               </>
             )}
             onRowClick={c => router.push(settingsHref(scope, c.id, 'company'))}
@@ -640,12 +815,19 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       </Tabs>
 
       {/* ---------- dialogs ---------- */}
-      <InviteDialog kind={invite} scope={scope} onClose={() => setInvite(null)} onCreated={onCreated} />
-      <CredentialsDialog creds={creds} onClose={() => setCreds(null)} />
+      <InviteDialog kind={invite} scope={scope} onClose={() => setInvite(null)} onCreated={onCreated} live={inviteLive} busy={busy} />
+      <CredentialsDialog creds={creds} onClose={() => { setCreds(null); setCredsTitle(undefined); }} title={credsTitle} />
       <TwoFactorDialog
         target={mfa}
         onClose={() => setMfa(null)}
         onSave={(id, on, phone) => {
+          if (isLive) {
+            const msg = on ? 'Two-step sign-in is on. They get a code at their next sign-in.' : 'Two-step sign-in turned off';
+            const co = companies.find(c => c.id === id);
+            if (co) run(coPath(co), 'PATCH', { action: 'mfa', enabled: on, phone }, msg);
+            else { const u = users.find(x => x.id === id); if (u) run(userPath(u), 'PATCH', { type: u.kind, action: 'mfa', enabled: on, phone }, msg); }
+            return;
+          }
           if (id.startsWith('co')) patchCompany(id, { mfa: on });
           else patchUser(id, { mfa: on, phone });
           toast.success(on ? 'Two-step sign-in is on. They get a code at their next sign-in.' : 'Two-step sign-in turned off');
@@ -654,18 +836,32 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />
       <AssignDashboardDialog
         targets={assign}
+        scope={scope}
         onClose={() => setAssign(null)}
+        live={isLive ? async (src, mode, name) => {
+          const targets = users.filter(u => assign?.some(a => a.id === u.id)).map(u => ({ id: u.id, type: u.kind, name: u.name }));
+          const r = await run<BulkOut>('/users/bulk', 'POST', { action: 'assign_dashboard', targets, sourceId: src.id, sourceType: src.type, mode, name });
+          if (!r) return null;
+          if (r.failed.length) toast.error(`${r.failed.length} could not be changed`, { description: r.failed.map(f => `${f.name}: ${f.reason}`).join('; ') });
+          return { ok: r.ok.length, skipped: r.skipped.map(x => `${x.name} (${x.reason})`) };
+        } : undefined}
         onAssigned={(ids, name, mode, source) =>
           setUsers(us => us.map(u => (ids.includes(u.id) ? { ...u, hasCustom: true, customName: mode === 'independent' ? name : undefined, copiedFrom: mode === 'linked' ? source : undefined, independent: mode === 'independent', dashboards: [{ name: mode === 'linked' ? `Copied from ${source}` : name, source: 'Custom', boards: 3, practice: u.practices[0] }] } : u)))
         }
       />
       <ManageClientsDialog
         target={clients}
+        practices={practiceList}
         onClose={() => setClients(null)}
         confirmRemove={(pname, run) =>
           setConfirm({ title: `Remove ${pname}?`, description: `${clients?.name} will lose access to this medical practice.`, confirmLabel: 'Remove', destructive: true, onConfirm: () => { run(); toast.success(`Removed ${pname}`); } })
         }
         onChange={(id, practiceIds) => {
+          if (isLive) {
+            const path = clients?.kindLabel === 'company' ? `/companies/${encodeURIComponent(id)}` : `/users/${encodeURIComponent(id)}`;
+            run(path, 'PATCH', { type: 'attorney', action: 'practices', practiceIds }).then(r => { if (r) setClients(c => (c ? { ...c, practiceIds } : c)); });
+            return;
+          }
           const practices = practiceIds.map(p => PRACTICES.find(x => x.id === p)!.name);
           if (clients?.kindLabel === 'company') patchCompany(id, { practiceIds, practices });
           else patchUser(id, { practiceIds, practices });
@@ -674,9 +870,32 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       />
       <BulkPracticeDialog
         state={bulkPractice}
+        practices={practiceList}
         onClose={() => setBulkPractice(null)}
         onRun={(mode, pid) => {
           const ids = bulkPractice!.ids;
+          if (isLive) {
+            const pname = practiceList.find(p => p.id === pid)?.name ?? '';
+            setBulkPractice(null);
+            (async () => {
+              const out: BulkOut = { ok: [], skipped: [], failed: [] };
+              const us = users.filter(u => ids.includes(u.id));
+              if (us.length) {
+                const r = await liveFetch<BulkOut>('/users/bulk', 'POST', { action: mode === 'add' ? 'practice_add' : 'practice_remove', practiceId: pid, targets: us.map(u => ({ id: u.id, type: u.kind, name: u.name })) }).catch(e => ({ ok: [], skipped: [], failed: [{ name: `${us.length} users`, reason: e instanceof Error ? e.message : 'failed' }] }));
+                out.ok.push(...r.ok); out.skipped.push(...r.skipped); out.failed.push(...r.failed);
+              }
+              for (const c of companies.filter(x => ids.includes(x.id))) {
+                const has = c.practiceIds.includes(pid);
+                if (mode === 'add' ? has : !has) { out.skipped.push({ name: c.name, reason: mode === 'add' ? 'already linked' : 'not linked' }); continue; }
+                if (mode === 'remove' && c.practiceIds.length === 1) { out.skipped.push({ name: c.name, reason: 'needs at least one practice' }); continue; }
+                const next = mode === 'add' ? [...c.practiceIds, pid] : c.practiceIds.filter(p => p !== pid);
+                try { await liveFetch(coPath(c), 'PATCH', { action: 'practices', practiceIds: next }); out.ok.push(c.name); } catch (e) { out.failed.push({ name: c.name, reason: e instanceof Error ? e.message : 'failed' }); }
+              }
+              router.refresh();
+              setResult({ title: `${mode === 'add' ? 'Add' : 'Remove'} ${pname}`, ...out });
+            })();
+            return;
+          }
           const pname = PRACTICES.find(p => p.id === pid)!.name;
           const ok: string[] = [];
           const skipped: { name: string; reason: string }[] = [];
@@ -701,11 +920,14 @@ export function UsersDirectory({ scope }: { scope: Scope }) {
       <UserDrawer
         user={drawer}
         scope={scope}
+        isLive={isLive}
         onClose={() => setDrawer(null)}
-        onLive={u => { setDrawer(null); setLive(u); }}
+        onLive={u => { setDrawer(null); if (isLive) void openLivePreview(u.kind, u.id, u.name); else setLive(u); }}
         onSettings={u => router.push(settingsHref(scope, u.id, typeParam(u)))}
       />
+      {isLive && <SetAdminDialog company={setAdminFor} onClose={() => setSetAdminFor(null)} onDone={r => showCreds('Company admin invited', r, r.name || '')} />}
     </div>
+    </DashboardSourcesContext.Provider>
   );
 }
 
@@ -766,7 +988,7 @@ function DashboardCell({ u, scope, onAssign, onRemove }: { u: DirUser; scope: Sc
 
 /* ---------------- Bulk add/remove practice ---------------- */
 
-function BulkPracticeDialog({ state, onClose, onRun }: { state: null | { mode: 'add' | 'remove'; ids: string[] }; onClose: () => void; onRun: (mode: 'add' | 'remove', practiceId: string) => void }) {
+function BulkPracticeDialog({ state, onClose, onRun, practices = PRACTICES }: { state: null | { mode: 'add' | 'remove'; ids: string[] }; onClose: () => void; onRun: (mode: 'add' | 'remove', practiceId: string) => void; practices?: { id: string; name: string }[] }) {
   const [pid, setPid] = React.useState('');
   React.useEffect(() => setPid(''), [state]);
   return (
@@ -780,7 +1002,7 @@ function BulkPracticeDialog({ state, onClose, onRun }: { state: null | { mode: '
           <Label>Medical practice</Label>
           <Select value={pid} onValueChange={setPid}>
             <SelectTrigger><SelectValue placeholder="Choose a practice" /></SelectTrigger>
-            <SelectContent>{PRACTICES.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+            <SelectContent>{practices.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
           </Select>
         </div>
         <DialogFooter>
@@ -831,9 +1053,20 @@ function LivePreviewDialog({ user, onClose }: { user: DirUser | null; onClose: (
 
 /* ---------------- User detail drawer ---------------- */
 
-function UserDrawer({ user, scope, onClose, onLive, onSettings }: { user: DirUser | null; scope: Scope; onClose: () => void; onLive: (u: DirUser) => void; onSettings: (u: DirUser) => void }) {
+function UserDrawer({ user, scope, isLive, onClose, onLive, onSettings }: { user: DirUser | null; scope: Scope; isLive?: boolean; onClose: () => void; onLive: (u: DirUser) => void; onSettings: (u: DirUser) => void }) {
   const u = user;
-  const activity = React.useMemo(() => (u ? LOGS.filter((_, i) => (i + u.name.length) % 23 === 0).slice(0, 6) : []), [u]);
+  const mockActivity = React.useMemo(() => (u && !isLive ? LOGS.filter((_, i) => (i + u.name.length) % 23 === 0).slice(0, 6) : []), [u, isLive]);
+  const [liveActivity, setLiveActivity] = React.useState<{ id: string; action: string; at: string }[] | null>(null);
+  React.useEffect(() => {
+    if (!isLive || !u) return;
+    let cancelled = false;
+    setLiveActivity(null);
+    liveFetch<{ activity: { id: string; action: string; at: string }[] }>(`/users/${encodeURIComponent(u.id)}?type=${u.kind}`)
+      .then(r => { if (!cancelled) setLiveActivity(r.activity); })
+      .catch(() => { if (!cancelled) setLiveActivity([]); });
+    return () => { cancelled = true; };
+  }, [isLive, u]);
+  const activity = isLive ? liveActivity ?? [] : mockActivity;
   return (
     <Sheet open={!!u} onOpenChange={o => !o && onClose()}>
       <SheetContent className="w-full overflow-y-auto sm:max-w-md">
@@ -845,7 +1078,7 @@ function UserDrawer({ user, scope, onClose, onLive, onSettings }: { user: DirUse
                 <div className="min-w-0">
                   <SheetTitle className="truncate">{u.name}</SheetTitle>
                   <SheetDescription className="truncate">{u.email}</SheetDescription>
-                  <div className="mt-1 flex flex-wrap gap-1.5"><StatusBadge status={u.status} /><Badge variant="neutral">{u.role}</Badge><MfaBadge on={u.mfa} /></div>
+                  <div className="mt-1 flex flex-wrap gap-1.5"><StatusBadge status={u.status} />{lockOf(u).locked && <StatusBadge status="Locked" />}<Badge variant="neutral">{u.role}</Badge><MfaBadge on={u.mfa} /></div>
                 </div>
               </div>
             </SheetHeader>
@@ -869,6 +1102,8 @@ function UserDrawer({ user, scope, onClose, onLive, onSettings }: { user: DirUse
             </dl>
             <div className="mt-6">
               <p className="mb-2 text-sm font-semibold">Recent activity</p>
+              {isLive && liveActivity === null && <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader className="h-4 w-4" /> Loading…</p>}
+              {isLive && liveActivity?.length === 0 && <p className="text-sm text-muted-foreground">No activity recorded yet.</p>}
               <ul className="space-y-2">
                 {activity.map(l => (
                   <li key={l.id} className="flex items-center gap-2 text-sm">
@@ -881,7 +1116,7 @@ function UserDrawer({ user, scope, onClose, onLive, onSettings }: { user: DirUse
             </div>
             <div className="mt-6 flex gap-2">
               <Button className="flex-1" onClick={() => onSettings(u)}><Settings2 className="h-4 w-4" /> User settings</Button>
-              {scope === 'admin' && u.status !== 'Revoked' && <Button variant="outline" onClick={() => onLive(u)}><Eye className="h-4 w-4" /> Live preview</Button>}
+              {scope === 'admin' && (isLive ? u.status === 'Active' && !lockOf(u).locked : u.status !== 'Revoked') && <Button variant="outline" onClick={() => onLive(u)}><Eye className="h-4 w-4" /> Live preview</Button>}
             </div>
           </>
         )}
